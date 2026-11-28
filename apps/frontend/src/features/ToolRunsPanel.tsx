@@ -15,10 +15,10 @@ const statusLabels: Record<ToolRunView['status'], string> = {
 const runtimeLabels: Partial<Record<ToolRunView['operation_id'], string>> = {
   smoke_test: 'Smoke-проверка пакета', start_preview: 'Запуск preview', stop_preview: 'Остановка preview',
 };
-export function ToolRunsPanel({ snapshot, capabilities, connected, pending, onQueue, onSelectArtifact, onSelectDecision, awaitingToolEvent = false, selectedId = null, onSelectAll }: {
+export function ToolRunsPanel({ snapshot, capabilities, connected, pending, onQueue, onSelectArtifact, onSelectDecision, awaitingToolEvent = false, selectedId = null, onSelectAll, readOnly = false }: {
   snapshot: Snapshot | null; capabilities: CapabilitiesResponse | null; connected: boolean; pending: boolean;
   onQueue: QueueTool; onSelectArtifact: (id: string) => void; onSelectDecision: (id: string) => void;
-  awaitingToolEvent?: boolean;
+  awaitingToolEvent?: boolean; readOnly?: boolean;
   selectedId?: string | null; onSelectAll?: () => void;
 }) {
   const candidate = snapshot?.candidate;
@@ -40,7 +40,7 @@ export function ToolRunsPanel({ snapshot, capabilities, connected, pending, onQu
   const disabled = pending || reason !== null;
   return <section className="tool-panel" aria-label="Проверки кандидата" data-candidate-revision={candidate?.revision}>
     <div className="decision-heading"><h3>Проверки кандидата{candidate ? ' · версия ' + candidate.revision : ''}</h3></div>
-    <p className="field-hint">Runner выполняет реальные локальные процессы. {version === 'clinic-v4'
+    {!readOnly ? <><p className="field-hint">Runner выполняет реальные локальные процессы. {version === 'clinic-v4'
       ? 'Циклы и отчёты доступны во вкладке QA. Пакет, smoke и управление сессией доступны во вкладке Preview.'
       : version === 'clinic-v3' ? 'История автоматических циклов и отчёты доступны во вкладке QA. DevOps и preview пока недоступны.'
         : 'QA, DevOps и preview пока недоступны.'}</p>
@@ -49,7 +49,7 @@ export function ToolRunsPanel({ snapshot, capabilities, connected, pending, onQu
       onClick={() => { if (!disabled && candidate) void onQueue({ operation_id: operation.id, workspace_id: candidate.id,
         snapshot_version: candidate.revision, required_isolation: 'process_only', timeout_seconds: 180, output_limit_bytes: 262144 }); }}>{operation.label}</button>)}</div>
     {reason ? <p className="field-hint" role="status">{reason}</p> : null}
-    {pending ? <p className="field-hint" role="status">Сохраняем команду проверки…</p> : null}
+    {pending ? <p className="field-hint" role="status">Сохраняем команду проверки…</p> : null}</> : null}
     {selectedId ? <button type="button" className="button text" onClick={onSelectAll}>Все проверки</button> : null}
     {tools.length ? <ol className="tool-list">{tools.filter(tool => !selectedId || tool.id === selectedId).sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at) || right.id.localeCompare(left.id)).map(tool => {
       const decision = snapshot?.decisions?.find(item => item.tool_run_id === tool.id && item.status === 'open');

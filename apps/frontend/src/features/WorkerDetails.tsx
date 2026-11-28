@@ -93,8 +93,8 @@ export function ArtifactBrowser({ artifacts, selectedId, onSelect, snapshot, onS
       : <ArtifactDocument key={selected.id} artifact={selected} artifacts={artifacts} /> : null}</div>;
 }
 
-function AttemptTracePanel({ attempt }: { attempt: AgentRunView }) {
-  const resource = useImmutableResource(attempt.id, api.attemptTrace, attempt.status + ':' + (attempt.finished_at ?? ''));
+function AttemptTracePanel({ attempt, recorded }: { attempt: AgentRunView; recorded: boolean }) {
+  const resource = useImmutableResource(attempt.id, recorded ? api.recordedAttemptTrace : api.attemptTrace, attempt.status + ':' + (attempt.finished_at ?? ''));
   return <section className="attempt-trace" aria-label="Trace попытки">
     {resource.loading ? <p role="status" className="field-hint">Загружаем trace…</p> : null}
     {resource.error ? <ResourceError message={resource.error} retry={resource.retry} /> : null}
@@ -103,12 +103,13 @@ function AttemptTracePanel({ attempt }: { attempt: AgentRunView }) {
   </section>;
 }
 
-export function AttemptList({ attempts, artifacts, tasks = [], onSelectArtifact, active = true }: {
-  attempts: AgentRunView[]; artifacts: ArtifactView[]; tasks?: TaskView[]; onSelectArtifact?: (id: string) => void; active?: boolean;
+export function AttemptList({ attempts, artifacts, tasks = [], onSelectArtifact, active = true, recorded = false }: {
+  attempts: AgentRunView[]; artifacts: ArtifactView[]; tasks?: TaskView[]; onSelectArtifact?: (id: string) => void; active?: boolean; recorded?: boolean;
 }) {
   const [traceId, setTraceId] = useState<string | null>(null);
   return <ol className="attempt-list">{[...attempts].sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at) || right.number - left.number).map(attempt => {
     const task = tasks.find(item => item.id === attempt.task_id);
+    const traceAvailable = attempt.trace_available && (!recorded || (attempt.finished_at != null && ['succeeded', 'failed', 'cancelled'].includes(attempt.status)));
     return (
     <li key={attempt.id} className="attempt-entry" data-attempt-id={attempt.id}>
       <div className="attempt-heading"><strong>{(task ? roleDetails[task.role].name + ' · ' : '') + (task && task.iteration > 0 ? 'Итерация исправления ' + task.iteration + ' · ' : '') + 'Попытка ' + attempt.number}</strong><span className={'task-status status-' + attempt.status}>{attemptLabels[attempt.status]}</span></div>
@@ -124,17 +125,17 @@ export function AttemptList({ attempts, artifacts, tasks = [], onSelectArtifact,
           <div><dt>Входные / выходные токены</dt><dd>{attempt.input_tokens ?? '—'} / {attempt.output_tokens ?? '—'}</dd></div></dl>
         <ArtifactText content={JSON.stringify(attempt.parameters, null, 2)} />
       </details>
-      {attempt.trace_available ? <button type="button" className="button text" aria-expanded={traceId === attempt.id}
+      {traceAvailable ? <button type="button" className="button text" aria-expanded={traceId === attempt.id}
         onClick={() => setTraceId(traceId === attempt.id ? null : attempt.id)}><ScrollText size={14} />{traceId === attempt.id ? 'Скрыть trace' : 'Открыть trace'}</button>
         : <p className="field-hint">Trace этой попытки недоступен.</p>}
-      {active && traceId === attempt.id ? <AttemptTracePanel key={attempt.id} attempt={attempt} /> : null}
+      {traceAvailable && active && traceId === attempt.id ? <AttemptTracePanel key={attempt.id} attempt={attempt} recorded={recorded} /> : null}
     </li>);
   })}</ol>;
 }
 
 export function DecisionCard({ decision, artifacts, pending, connected, onResolve, onSelectArtifact, sourceEnabled = false, qualityEnabled = false, deliveryEnabled = false }: {
   decision: DecisionView; artifacts: ArtifactView[]; pending: boolean; connected: boolean;
-  onResolve: ResolveDecision; onSelectArtifact: (id: string) => void;
+  onResolve?: ResolveDecision; onSelectArtifact: (id: string) => void;
   sourceEnabled?: boolean; qualityEnabled?: boolean; deliveryEnabled?: boolean;
 }) {
   const [comment, setComment] = useState('');
@@ -158,7 +159,7 @@ export function DecisionCard({ decision, artifacts, pending, connected, onResolv
       return <li key={id}><button type="button" className="document-link" data-artifact-id={id} title={artifact?.relative_path}
         onClick={() => onSelectArtifact(id)}><FileText size={14} />{artifact ? artifactLabel(artifact) + ' · v' + artifact.version : id}</button></li>;
     })}</ul> : null}
-    {open ? <>
+    {open && !onResolve ? <p className="field-hint">На этом событии решение ещё ожидало ответа.</p> : open && onResolve ? <>
       {toolUncertain ? <p className="decision-risk">Исход локального процесса неизвестен. Проверьте, что процесс остановлен, и объясните, как вы это установили. Подтверждение сохранит проверку как неуспешную; автоматического повторного запуска нет.</p>
         : reconciliation ? <p className="decision-risk">Сверка предыдущей отправки не останавливает новую работу. Пауза и отмена ожидают известного исхода старой попытки. Подтверждайте отказ только при известном результате.</p>
         : uncertain ? <p className="decision-risk">Исход предыдущей отправки неизвестен. Повтор может создать дублирующий вызов и дополнительные расходы. Подтверждайте отказ только при известном результате.</p>

@@ -32,7 +32,7 @@ export function AgentStrip({ roles, agents, selected, onSelect, hasRun }: Props)
 }
 
 export function AgentPanel({ definition, snapshot, active, connected, pending, onResolve, onSelectTool }: {
-  definition: RoleDefinition; snapshot: Snapshot | null; active: boolean; connected: boolean; pending: boolean; onResolve: ResolveDecision;
+  definition: RoleDefinition; snapshot: Snapshot | null; active: boolean; connected: boolean; pending: boolean; onResolve?: ResolveDecision;
   onSelectTool?: (id: string) => void;
 }) {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
@@ -75,10 +75,10 @@ export function AgentPanel({ definition, snapshot, active, connected, pending, o
         sourceEnabled={hasCandidateWorkflow(version)} qualityEnabled={hasQualityWorkflow(version)} deliveryEnabled={version === 'clinic-v4'}
         artifacts={snapshot?.artifacts ?? []} pending={pending} connected={connected} onResolve={onResolve} onSelectArtifact={setSelectedArtifactId} />)}
       {attempts.length ? <><h3 className="workflow-subheading">Попытки</h3><AttemptList attempts={attempts} artifacts={snapshot?.artifacts ?? []}
-        onSelectArtifact={setSelectedArtifactId} tasks={snapshot?.tasks} active={active} /></> : <p className="field-hint">Попыток выполнения пока нет.</p>}
+        onSelectArtifact={setSelectedArtifactId} tasks={snapshot?.tasks} active={active} recorded={!onResolve} /></> : <p className="field-hint">Попыток выполнения пока нет.</p>}
       {visibleArtifacts.length ? <><h3 className="workflow-subheading">Документы и входы</h3><ArtifactBrowser artifacts={visibleArtifacts}
         selectedId={active ? selectedArtifactId : null} onSelect={setSelectedArtifactId} snapshot={snapshot} onSelectTool={onSelectTool} /></> : null}
     </div> : null}
-    <a className="model-preview-link" href={previewUrl.pathname + previewUrl.search}><Play size={14} />Посмотреть анимации модели</a>
+    {onResolve ? <a className="model-preview-link" href={previewUrl.pathname + previewUrl.search}><Play size={14} />Посмотреть анимации модели</a> : null}
   </section>;
 }

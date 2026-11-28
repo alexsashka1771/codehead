@@ -1,4 +1,4 @@
-import { CirclePause, FlaskConical, Pause, Play, Square, Unplug } from 'lucide-react';
+import { CirclePause, FlaskConical, History, Pause, Play, Square, Unplug } from 'lucide-react';
 import { hasQualityWorkflow } from '../state/workflowVersions';
 import type { RunCommand, RunView, Snapshot, StartRun, UsageSummary } from '../../../../packages/contracts';
 import { formatTime, runLabels, terminalStatuses } from './roles';
@@ -6,14 +6,14 @@ import { formatTime, runLabels, terminalStatuses } from './roles';
 interface Props {
   run: RunView | null; runs: RunView[]; snapshot: Snapshot | null; loading: boolean; pending: string | null;
   hasProject: boolean; connected: boolean; usage: UsageSummary | null;
-  testAvailable?: boolean; testReason?: string | null;
+  testAvailable?: boolean; testReason?: string | null; replayAvailable?: boolean;
   testScenario?: NonNullable<StartRun['test_scenario']>; onScenarioChange?: (scenario: NonNullable<StartRun['test_scenario']>) => void;
   onSelectRun: (id: string) => void; onStart: () => void; onStartTest: (scenario: NonNullable<StartRun['test_scenario']>) => void; onCommand: (command: RunCommand['command']) => void;
 }
 export const testScenarioLabels = { standard: 'Обычная проверка', repair_success: 'Ошибка HTTP → исправление', repair_blocked: 'Ошибка HTTP → лимит исправлений' };
 
 export function RunPanel({ run, runs, snapshot, loading, pending, hasProject, connected, usage, testAvailable = false, testReason,
-  onSelectRun, onStart, onStartTest, onCommand, testScenario = 'standard', onScenarioChange }: Props) {
+  onSelectRun, onStart, onStartTest, onCommand, testScenario = 'standard', onScenarioChange, replayAvailable = false }: Props) {
   const currentRun = snapshot?.run ?? run;
   const activeRun = runs.find((item) => !terminalStatuses.includes(item.id === currentRun?.id ? currentRun.status : item.status));
   const toolActive = snapshot?.tool_runs?.some(tool => ['created', 'running', 'uncertain'].includes(tool.status)) ?? false;
@@ -45,6 +45,8 @@ export function RunPanel({ run, runs, snapshot, loading, pending, hasProject, co
         {canPause ? <button className="button secondary" type="button" disabled={Boolean(pending) || !connected} onClick={() => onCommand('pause')}><Pause size={15} />Пауза</button> : null}
         {canResume ? <button className="button secondary" type="button" disabled={Boolean(pending) || !connected} onClick={() => onCommand('resume')}><Play size={15} />Продолжить</button> : null}
         {canCancel ? <button className="button text danger" type="button" disabled={Boolean(pending) || !connected} onClick={() => onCommand('cancel')}><Square size={13} />Отменить запуск</button> : null}
+        {replayAvailable && currentRun && terminalStatuses.includes(currentRun.status) ? <a className="button secondary replay-link"
+          href={`?${new URLSearchParams({ view: 'replay', project: currentRun.project_id, run: currentRun.id })}`}><History size={15} aria-hidden="true" />Открыть Replay</a> : null}
       </div>
       <p className="execution-note">{test ? hasQualityWorkflow(currentRun?.workflow_version)
         ? 'Тестовый источник. PM → Architect → CTO → Backend + Frontend → реальные проверки Python, HTTP и сборка → QA → до двух исправлений. '

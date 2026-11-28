@@ -15,7 +15,7 @@ type Tab = 'tasks' | 'events' | 'candidate' | 'tools' | 'quality' | 'preview' | 
 interface Props {
   snapshot: Snapshot | null; events: DomainEvent[]; capabilities: CapabilitiesResponse | null; loading: boolean;
   expanded: boolean; onExpandedChange: (expanded: boolean) => void;
-  connected: boolean; pending: boolean; onResolve: ResolveDecision;
+  connected: boolean; pending: boolean; onResolve?: ResolveDecision; readOnly?: boolean;
   onQueueTool?: QueueTool;
   awaitingToolEvent?: boolean;
   toolRequest?: { runId: string; id: string } | null;
@@ -28,7 +28,7 @@ const eventNames: Record<string, string> = {
 const capabilityNames: Record<string, string> = { persistence: 'Сохранение состояния', event_stream: 'Поток событий', worker: 'Исполнение задач', test_execution: 'Тестовое исполнение', first_roles: 'PM → Architect → CTO', live_generation: 'Генерация приложения', replay: 'Воспроизведение запусков', runner: 'Runner', qa_execution: 'Контроль качества', delivery: 'Доставка пакета', preview: 'Локальный preview' };
 const capabilityStatus = { available: 'Доступно', planned: 'Планируется', disabled: 'Отключено', degraded: 'Ограничено' };
 
-export function Inspector({ snapshot, events, capabilities, loading, expanded, onExpandedChange: setExpanded, connected, pending, onResolve, onQueueTool, awaitingToolEvent = false, toolRequest }: Props) {
+export function Inspector({ snapshot, events, capabilities, loading, expanded, onExpandedChange: setExpanded, connected, pending, onResolve, onQueueTool, awaitingToolEvent = false, toolRequest, readOnly = false }: Props) {
   const [tab, setTab] = useState<Tab>(toolRequest?.runId === snapshot?.run.id && toolRequest ? 'tools' : 'tasks');
   const [toolSelection, setToolSelection] = useState<{ runId: string; id: string } | null>(toolRequest ?? null);
   useEffect(() => { if (toolRequest) { setToolSelection(toolRequest); setTab('tools'); } }, [toolRequest]);
@@ -64,7 +64,7 @@ export function Inspector({ snapshot, events, capabilities, loading, expanded, o
     { id: 'attempts' as const, label: 'Попытки ролей', short: 'Попытки', count: attempts.length, icon: History },
     { id: 'decisions' as const, label: 'Решения автора', short: 'Решения', count: decisions.filter(decision => decision.status === 'open').length, icon: ListChecks },
     { id: 'capabilities' as const, label: 'Возможности', short: 'Система', icon: Boxes },
-  ];
+  ].filter(item => !readOnly || item.id !== 'capabilities');
   return <section className={`inspector ${expanded ? 'expanded' : ''}`} aria-label="Данные запуска">
     <div className="inspector-bar"><div className="inspector-tabs" role="tablist" aria-label="Данные запуска">{tabs.map(({ id, label, short, count, icon: Icon }, index) => <button key={id} ref={(element) => { tabButtons.current[index] = element; }} id={`tab-${id}`} role="tab" aria-label={label} title={label} tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-content" className={`inspector-tab ${tab === id && expanded ? 'active' : ''}`} onClick={() => { setTab(id); setExpanded(true); }} onKeyDown={(event) => {
       const target = event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : null;
@@ -75,15 +75,15 @@ export function Inspector({ snapshot, events, capabilities, loading, expanded, o
       {tab === 'events' ? events.length ? <ol className="event-list">{events.map((event) => <li key={event.event_id}><span className="event-seq">#{String(event.seq).padStart(3, '0')}</span><time dateTime={event.occurred_at}>{formatTime(event.occurred_at)}</time><span className="event-message">{eventNames[event.event_type ?? ''] ?? event.event_type}{event.event_type === 'task.queued' ? <span className="event-role">{roleDetails[event.payload.task.role].name}</span> : event.event_type === 'workflow.updated' ? <span className="event-role">{event.payload.action}</span> : null}</span><code>{event.event_type}</code></li>)}</ol> : <EmptyState icon={<ScrollText size={26} />} title={loading ? 'Загружаем историю…' : 'В журнале пока пусто'} text="Здесь появятся события, сохранённые сервером. История останется после обновления страницы." /> : null}
       {tab === 'artifacts' ? artifacts.length ? <ArtifactBrowser artifacts={artifacts} selectedId={expanded ? selectedArtifactId : null} onSelect={selectArtifact} snapshot={snapshot} onSelectTool={selectTool} /> : <EmptyState icon={<FileBox size={26} />} title="Результатов пока нет" text="После тестового выполнения первых ролей здесь появятся неизменяемые документы с указанным источником." /> : null}
       {tab === 'candidate' ? <CandidatePanel snapshot={snapshot} onSelectArtifact={selectArtifact} onSelectAttempt={selectAttempt} /> : null}
-      {tab === 'tools' ? <ToolRunsPanel snapshot={snapshot} capabilities={capabilities} connected={connected} pending={pending || !onQueueTool} awaitingToolEvent={awaitingToolEvent}
+      {tab === 'tools' ? <ToolRunsPanel snapshot={snapshot} capabilities={capabilities} connected={connected} pending={pending || !onQueueTool} awaitingToolEvent={awaitingToolEvent} readOnly={readOnly}
         onQueue={onQueueTool ?? (async () => false)} onSelectArtifact={selectArtifact} onSelectDecision={selectDecision} selectedId={selectedToolId} onSelectAll={() => setToolSelection(null)} /> : null}
       {tab === 'quality' ? <QualityPanel snapshot={snapshot} onSelectArtifact={selectArtifact} onSelectTool={selectTool} onSelectTask={selectTask} /> : null}
-      {tab === 'preview' && expanded ? <PreviewPanel key={snapshot?.run.id} snapshot={snapshot} connected={connected}
+      {tab === 'preview' && expanded ? <PreviewPanel key={snapshot?.run.id} snapshot={snapshot} connected={connected} readOnly={readOnly}
         availabilityReason={previewCapability && previewCapability.status !== 'available' ? previewCapability.reason ?? 'Локальный preview недоступен.' : null}
         onSelectArtifact={selectArtifact} onSelectTool={selectTool} /> : null}
-      {tab === 'attempts' ? attempts.length ? <div className="worker-data"><AttemptList key={snapshot?.run.id + ':' + selectedAttemptId} attempts={selectedAttemptId ? attempts.filter(attempt => attempt.id === selectedAttemptId) : attempts} artifacts={artifacts} tasks={tasks} onSelectArtifact={selectArtifact} active={expanded} />{selectedAttemptId ? <button type="button" className="button text" onClick={() => setAttemptSelection(null)}>Все попытки</button> : null}</div> : <EmptyState icon={<History size={26} />} title="Попыток пока нет" text="Worker сохраняет каждую попытку, её входы и результат. Live-провайдер пока недоступен." /> : null}
+      {tab === 'attempts' ? attempts.length ? <div className="worker-data"><AttemptList key={snapshot?.run.id + ':' + selectedAttemptId} attempts={selectedAttemptId ? attempts.filter(attempt => attempt.id === selectedAttemptId) : attempts} artifacts={artifacts} tasks={tasks} onSelectArtifact={selectArtifact} active={expanded} recorded={readOnly} />{selectedAttemptId ? <button type="button" className="button text" onClick={() => setAttemptSelection(null)}>Все попытки</button> : null}</div> : <EmptyState icon={<History size={26} />} title="Попыток пока нет" text="Worker сохраняет каждую попытку, её входы и результат. Live-провайдер пока недоступен." /> : null}
       {tab === 'decisions' ? decisions.length ? <div className="worker-data">{(selectedDecisionId ? decisions.filter(decision => decision.id === selectedDecisionId) : decisions).map(decision => <DecisionCard key={decision.id + ':' + decision.version}
-        decision={decision} sourceEnabled={hasCandidateWorkflow(version)} qualityEnabled={hasQualityWorkflow(version)} deliveryEnabled={version === 'clinic-v4'} artifacts={artifacts} pending={pending} connected={connected} onResolve={onResolve} onSelectArtifact={selectArtifact} />)}
+        decision={decision} sourceEnabled={hasCandidateWorkflow(version)} qualityEnabled={hasQualityWorkflow(version)} deliveryEnabled={version === 'clinic-v4'} artifacts={artifacts} pending={pending} connected={connected} onResolve={readOnly ? undefined : onResolve} onSelectArtifact={selectArtifact} />)}
         {selectedDecisionId ? <button type="button" className="button text" onClick={() => setDecisionSelection(null)}>Все решения</button> : null}</div>
         : <EmptyState icon={<ListChecks size={26} />} title="Решений пока нет" text="После оценки CTO здесь можно прочитать документы и принять или отклонить архитектуру." /> : null}
       {tab === 'capabilities' ? <div className="capability-list">{capabilities?.capabilities.length ? capabilities.capabilities.map((capability) => <div className="capability-row" key={capability.id}><strong>{capabilityNames[capability.id] ?? capability.id}</strong><span className={`capability-status ${capability.status}`}>{capabilityStatus[capability.status]}</span><p>{capability.reason ?? 'Подключено к текущему серверу.'}</p></div>) : <EmptyState icon={<Boxes size={26} />} title="Нет данных о возможностях" text="Восстановите соединение с сервером, чтобы получить актуальный список." />}</div> : null}

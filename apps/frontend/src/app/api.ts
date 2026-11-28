@@ -11,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function checkedResponse(path: string, options: RequestInit = {}): Promise<Response> {
   const timeout = AbortSignal.timeout(12_000);
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   const response = await fetch(path, { ...options, signal });
@@ -22,6 +22,11 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
       correlation_id: '', retriable: response.status >= 500,
     }, response.status);
   }
+  return response;
+}
+
+async function request<T>(path: string, options?: RequestInit): Promise<T> {
+  const response = await checkedResponse(path, options);
   return response.json() as Promise<T>;
 }
 
@@ -79,6 +84,12 @@ export const api = {
   runs: (projectId: string, signal?: AbortSignal) => request<RunView[]>(`/api/projects/${encodeURIComponent(projectId)}/runs`, { signal }),
   start: (projectId: string, key: string, mode: StartRun['mode'] = 'live', testScenario: StartRun['test_scenario'] = 'standard') => post<RunView>(`/api/projects/${encodeURIComponent(projectId)}/runs`, { ...startParameters, mode, test_scenario: mode === 'test' ? testScenario : 'standard' }, key),
   snapshot: (runId: string, signal?: AbortSignal) => request<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot`, { signal }),
+  recordedSnapshot: (runId: string, signal?: AbortSignal) => request<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot?recording=true`, { signal }),
+  recordedEvents: (runId: string, after: number, signal?: AbortSignal) => request<EventsPage>(`/api/runs/${encodeURIComponent(runId)}/events?after_seq=${after}&limit=100&recording=true`, { signal }),
+  runExport: async (runId: string, expectedSeq: number) => {
+    const response = await checkedResponse(`/api/runs/${encodeURIComponent(runId)}/export?expected_seq=${expectedSeq}`, { cache: 'no-store' });
+    return response.blob();
+  },
   candidate: (runId: string, signal?: AbortSignal) => request<CandidateView | null>(`/api/runs/${encodeURIComponent(runId)}/candidate`, { signal }),
   tools: (runId: string, signal?: AbortSignal) => request<ToolRunView[]>(`/api/runs/${encodeURIComponent(runId)}/tools`, { signal }),
   queueTool: (runId: string, command: ToolCommand, key: string) => post<ToolRunView>(`/api/runs/${encodeURIComponent(runId)}/tools/commands`, command, key),
@@ -90,6 +101,7 @@ export const api = {
   usage: (runId: string, signal?: AbortSignal) => request<UsageSummary>(`/api/runs/${encodeURIComponent(runId)}/usage`, { signal }),
   agentRuns: (runId: string, signal?: AbortSignal) => request<AgentRunView[]>(`/api/runs/${encodeURIComponent(runId)}/agent-runs`, { signal }),
   attemptTrace: (attemptId: string, signal?: AbortSignal) => request<AttemptTrace>(`/api/agent-runs/${encodeURIComponent(attemptId)}/trace`, { signal }),
+  recordedAttemptTrace: (attemptId: string, signal?: AbortSignal) => request<AttemptTrace>(`/api/agent-runs/${encodeURIComponent(attemptId)}/trace?recording=true`, { signal }),
   decisions: (runId: string, signal?: AbortSignal) => request<DecisionView[]>(`/api/runs/${encodeURIComponent(runId)}/decisions`, { signal }),
   resolveDecision: (decisionId: string, resolution: DecisionResolution, key: string) => post<RunView>(`/api/decisions/${encodeURIComponent(decisionId)}/resolve`, resolution, key),
   artifact: (artifactId: string, signal?: AbortSignal) => request<ArtifactView>(`/api/artifacts/${encodeURIComponent(artifactId)}`, { signal }),

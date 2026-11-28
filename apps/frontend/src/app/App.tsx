@@ -247,6 +247,7 @@ export function App() {
             connected={connected} usage={stream.usage} onSelectRun={workspace.selectRun} onStart={() => start('live')}
             onStartTest={scenario => start('test', scenario)} testScenario={workspace.testScenario} onScenarioChange={workspace.selectTestScenario}
             testAvailable={testReason === null} testReason={testReason}
+            replayAvailable={workspace.capabilities?.capabilities.some(capability => capability.id === 'replay' && capability.status === 'available')}
             onCommand={value => void command(value)} /> : null}
         </div>
       </aside>

@@ -4,6 +4,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import Response
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import OperationalError
 
 from codehead.api.parameters import ResourceId
@@ -201,11 +202,7 @@ def capabilities(request: Request):
                 if runner
                 else ("Worker с validate_backend, test_backend и build_frontend не подключён."),
             ),
-            Capability(
-                id="replay",
-                status="planned",
-                reason="Воспроизведение появится после рабочего workflow.",
-            ),
+            Capability(id="replay", status=persistence, reason=reason),
             Capability(
                 id="security", status="planned", reason="Security Agent относится к диплому."
             ),
@@ -264,8 +261,8 @@ def start_run(
 
 
 @router.get("/api/runs/{run_id}/snapshot", response_model=Snapshot)
-def snapshot(run_id: ResourceId, service: Service):
-    return service.snapshot(run_id)
+def snapshot(run_id: ResourceId, service: Service, recording: Annotated[bool, Query()] = False):
+    return service.snapshot(run_id, recording=recording)
 
 
 @router.get("/api/runs/{run_id}/events", response_model=EventsPage)
@@ -274,8 +271,40 @@ def events(
     service: Service,
     after_seq: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    recording: Annotated[bool, Query()] = False,
 ):
-    return service.events(run_id, after_seq, limit)
+    return service.events(run_id, after_seq, limit, recording=recording)
+
+
+def _audit_secrets(request: Request, service: ProjectService) -> tuple[str, ...]:
+    settings = request.app.state.settings
+    database_url = settings.database_url.get_secret_value()
+    configured_password = make_url(database_url).password if database_url else None
+    return tuple(
+        value
+        for value in (
+            settings.command_token.get_secret_value(),
+            configured_password,
+            service.database.engine.url.password,
+        )
+        if value
+    )
+
+
+@router.get("/api/runs/{run_id}/export", response_class=Response)
+def run_export(
+    run_id: ResourceId,
+    request: Request,
+    service: Service,
+    expected_seq: Annotated[int | None, Query(ge=1)] = None,
+):
+    return Response(
+        service.run_export(
+            run_id, expected_seq=expected_seq, secrets=_audit_secrets(request, service)
+        ),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="codehead-run-{run_id}.zip"'},
+    )
 
 
 @router.post("/api/runs/{run_id}/commands", response_model=RunView)
@@ -358,8 +387,14 @@ def tool_command(
 
 
 @router.get("/api/agent-runs/{attempt_id}/trace", response_model=AttemptTrace)
-def attempt_trace(attempt_id: ResourceId, service: Service):
-    return service.attempt_trace(attempt_id)
+def attempt_trace(
+    attempt_id: ResourceId,
+    request: Request,
+    service: Service,
+    recording: Annotated[bool, Query()] = False,
+):
+    secrets = _audit_secrets(request, service) if recording else ()
+    return service.attempt_trace(attempt_id, recording=recording, secrets=secrets)
 
 
 @router.get("/api/runs/{run_id}/decisions", response_model=list[DecisionView])

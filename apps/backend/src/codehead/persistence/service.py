@@ -49,6 +49,14 @@ from codehead.errors import DomainError
 from codehead.persistence.candidates import candidate_view
 from codehead.persistence.database import Database
 from codehead.persistence.delivery import DeliveryTransactions
+from codehead.persistence.export import (
+    archive_run,
+    attempt_trace_view,
+    check_export_input,
+    export_corrupt,
+    verified_artifact_bytes,
+    verified_attempt_trace,
+)
 from codehead.persistence.models import (
     Agent,
     AgentRun,
@@ -735,40 +743,80 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             self._save_receipt(session, scope, key, digest, result)
             return result
 
-    def snapshot(self, run_id: str) -> Snapshot:
-        self.refresh_worker_presence()
+    @staticmethod
+    def _require_recording(run):
+        if run.status not in TERMINAL_RUNS:
+            raise DomainError("recording_unavailable", "Запись доступна после завершения запуска.")
+
+    def snapshot(self, run_id: str, *, recording: bool = False) -> Snapshot:
+        if not recording:
+            self.refresh_worker_presence()
         with self.database.read() as session:
             run = self._run(session, run_id)
-            project = self._project(session, run.project_id)
-            artifacts = session.scalars(
+            if recording:
+                self._require_recording(run)
+            return self._snapshot(session, run)
+
+    @staticmethod
+    def _artifacts(session, run_id):
+        return list(
+            session.scalars(
                 select(Artifact)
                 .where(Artifact.run_id == run_id)
                 .order_by(Artifact.created_at, Artifact.id)
             )
-            return Snapshot(
-                project=ProjectView.model_validate(project),
-                run=RunView.model_validate(run),
-                tasks=[TaskView.model_validate(task) for task in self._tasks(session, run_id)],
-                agents=[AgentView.model_validate(agent) for agent in self._agents(session, run_id)],
-                artifacts=[ArtifactView.model_validate(artifact) for artifact in artifacts],
-                last_event_seq=run.last_event_seq,
-                agent_runs=[
-                    AgentRunView.model_validate(attempt)
-                    for attempt in self._attempts(session, run_id)
-                ],
-                decisions=[
-                    DecisionView.model_validate(decision)
-                    for decision in self._decisions(session, run_id)
-                ],
-                usage=self._usage(session, run),
-                candidate=candidate_view(session, run.id),
-                tool_runs=[
-                    ToolRunView.model_validate(tool) for tool in self._tools(session, run.id)
-                ],
-                quality_cycles=self._quality_views(session, run.id),
-                delivery=self._delivery_view(session, run.id),
-                preview_sessions=self._preview_views(session, run.id),
-            )
+        )
+
+    def _snapshot(self, session, run) -> Snapshot:
+        project = self._project(session, run.project_id)
+        return Snapshot(
+            project=ProjectView.model_validate(project),
+            run=RunView.model_validate(run),
+            tasks=[TaskView.model_validate(task) for task in self._tasks(session, run.id)],
+            agents=[AgentView.model_validate(agent) for agent in self._agents(session, run.id)],
+            artifacts=[
+                ArtifactView.model_validate(artifact)
+                for artifact in self._artifacts(session, run.id)
+            ],
+            last_event_seq=run.last_event_seq,
+            agent_runs=[
+                AgentRunView.model_validate(attempt) for attempt in self._attempts(session, run.id)
+            ],
+            decisions=[
+                DecisionView.model_validate(decision)
+                for decision in self._decisions(session, run.id)
+            ],
+            usage=self._usage(session, run),
+            candidate=candidate_view(session, run.id),
+            tool_runs=[ToolRunView.model_validate(tool) for tool in self._tools(session, run.id)],
+            quality_cycles=self._quality_views(session, run.id),
+            delivery=self._delivery_view(session, run.id),
+            preview_sessions=self._preview_views(session, run.id),
+        )
+
+    def run_export(
+        self, run_id: str, *, expected_seq: int | None = None, secrets: tuple[str, ...] = ()
+    ) -> bytes:
+        with self.database.read() as session:
+            run = self._run(session, run_id)
+            if expected_seq is not None and run.last_event_seq != expected_seq:
+                raise DomainError("recording_changed", "Журнал изменился. Загрузите запись заново.")
+            check_export_input(session, run)
+            try:
+                snapshot = self._snapshot(session, run)
+                artifacts = self._artifacts(session, run_id)
+                attempts = self._attempts(session, run_id)
+                events = session.scalars(
+                    select(Event)
+                    .where(Event.run_id == run_id)
+                    .order_by(Event.seq)
+                    .execution_options(yield_per=100)
+                )
+                return archive_run(
+                    snapshot, events, artifacts, attempts, EVENT_ADAPTER, secrets=secrets
+                )
+            except (ValueError, RecursionError):
+                raise export_corrupt() from None
 
     def usage(self, run_id: str) -> UsageSummary:
         with self.database.read() as session:
@@ -789,20 +837,21 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                 for decision in self._decisions(session, run_id)
             ]
 
-    def attempt_trace(self, attempt_id):
+    def attempt_trace(
+        self, attempt_id, *, recording: bool = False, secrets: tuple[str, ...] = ()
+    ) -> AttemptTrace:
         with self.database.read() as session:
             attempt = session.get(AgentRun, attempt_id)
             if attempt is None:
                 raise DomainError("not_found", "Попытка не найдена.", status=404)
-            return AttemptTrace(
-                attempt_id=attempt.id,
-                prompt=attempt.redacted_prompt,
-                raw_response=attempt.redacted_response,
-                parameters=attempt.parameters,
-                input_versions=attempt.input_versions,
-                stop_reason=attempt.stop_reason,
-                redaction_version=attempt.redaction_version,
-            )
+            if recording:
+                self._require_recording(self._run(session, attempt.run_id))
+                if attempt.status not in TERMINAL_RUNS:
+                    raise DomainError(
+                        "recording_unavailable", "Запись доступна после завершения попытки."
+                    )
+                return verified_attempt_trace(attempt, secrets=secrets)
+            return attempt_trace_view(attempt)
 
     def artifact(self, artifact_id):
         with self.database.read() as session:
@@ -816,11 +865,7 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             self._run(session, run_id)
             return [
                 ArtifactView.model_validate(artifact)
-                for artifact in session.scalars(
-                    select(Artifact)
-                    .where(Artifact.run_id == run_id)
-                    .order_by(Artifact.created_at, Artifact.id)
-                )
+                for artifact in self._artifacts(session, run_id)
             ]
 
     def candidate(self, run_id):
@@ -833,17 +878,9 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             artifact = session.get(Artifact, artifact_id)
             if artifact is None:
                 raise DomainError("not_found", "Артефакт не найден.", status=404)
-            if artifact.content_text is None:
+            if verified_artifact_bytes(artifact) is None:
                 raise DomainError(
                     "capability_unavailable", "Содержимое этой версии артефакта недоступно."
-                )
-            data = artifact.content_text.encode("utf-8")
-            if (
-                hashlib.sha256(data).hexdigest() != artifact.content_hash
-                or len(data) != artifact.byte_size
-            ):
-                raise DomainError(
-                    "artifact_corrupt", "Хэш или размер артефакта не совпадает.", status=409
                 )
             return ArtifactContent(
                 artifact_id=artifact.id,
@@ -1042,14 +1079,19 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             self._save_receipt(session, scope, key, digest, response)
             return response
 
-    def events(self, run_id: str, after_seq: int = 0, limit: int = 100) -> EventsPage:
+    def events(
+        self, run_id: str, after_seq: int = 0, limit: int = 100, *, recording: bool = False
+    ) -> EventsPage:
         if after_seq < 0 or not 1 <= limit <= 200:
             raise DomainError(
                 "validation_error", "Неверный курсор или размер страницы.", status=422
             )
-        self.refresh_worker_presence()
+        if not recording:
+            self.refresh_worker_presence()
         with self.database.read() as session:
             run = self._run(session, run_id)
+            if recording:
+                self._require_recording(run)
             if after_seq > run.last_event_seq:
                 raise DomainError("conflict", "Курсор опережает журнал. Загрузите новый снимок.")
             records = list(

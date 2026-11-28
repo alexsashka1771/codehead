@@ -17,17 +17,18 @@ const sessionLabels: Record<PreviewSessionView['status'], string> = {
 interface Props {
   snapshot: Snapshot | null;
   connected: boolean;
+  readOnly?: boolean;
   availabilityReason?: string | null;
   onSelectArtifact: (id: string) => void;
   onSelectTool: (id: string) => void;
 }
 
-export function PreviewPanel({ snapshot, connected, availabilityReason, onSelectArtifact, onSelectTool }: Props) {
-  const preview = usePreview(snapshot, connected);
+export function PreviewPanel({ snapshot, connected, availabilityReason, onSelectArtifact, onSelectTool, readOnly = false }: Props) {
+  const preview = usePreview(snapshot, connected && !readOnly);
   const delivery = snapshot?.delivery;
   const session = preview.session;
   if (!snapshot || !delivery) {
-    const reason = !snapshot ? 'Выберите сохранённый запуск.'
+    const reason = readOnly ? 'В этой части записи пакет ещё не появился.' : !snapshot ? 'Выберите сохранённый запуск.'
       : snapshot.run.workflow_version !== 'clinic-v4'
         ? `История ${snapshot.run.workflow_version} сохранена. Пакет и локальный preview доступны в новых тестовых запусках clinic-v4.`
         : snapshot.run.mode !== 'test' ? 'Локальная доставка доступна для тестового кандидата.'
@@ -37,9 +38,9 @@ export function PreviewPanel({ snapshot, connected, availabilityReason, onSelect
     </section>;
   }
 
-  const downloadable = delivery.status === 'ready' && snapshot.run.status === 'succeeded';
+  const downloadable = !readOnly && delivery.status === 'ready' && snapshot.run.status === 'succeeded';
   const ready = preview.openedOrigin || preview.canOpen;
-  const status = ready ? preview.openedOrigin ? 'Открыт' : 'Готов к открытию'
+  const status = readOnly && session?.status === 'ready' ? 'Был готов' : ready ? preview.openedOrigin ? 'Открыт' : 'Готов к открытию'
     : session?.status === 'ready' && !preview.checking ? 'Доступ утрачен'
       : session ? sessionLabels[session.status] : 'Не запущен';
   const openLabel = preview.openedOrigin ? 'Закрыть' : 'Открыть';

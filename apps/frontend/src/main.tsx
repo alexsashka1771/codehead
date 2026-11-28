@@ -5,7 +5,9 @@ import { SceneBoundary, SceneFallback } from './world/SceneFallback';
 import './app/styles.css';
 
 const AnimationStudio = lazy(() => import('./world/AnimationStudio'));
-const previewAnimations = new URLSearchParams(window.location.search).get('view') === 'animations';
+const ReplayWorkspace = lazy(() => import('./app/ReplayWorkspace'));
+const view = new URLSearchParams(window.location.search).get('view');
 createRoot(document.getElementById('root')!).render(<StrictMode>
-  {previewAnimations ? <SceneBoundary><Suspense fallback={<SceneFallback loading />}><AnimationStudio /></Suspense></SceneBoundary> : <App />}
+  {view === 'replay' ? <Suspense fallback={<p className="replay-initial" role="status">Replay · загружаем запись…</p>}><ReplayWorkspace /></Suspense>
+    : view === 'animations' ? <SceneBoundary><Suspense fallback={<SceneFallback loading />}><AnimationStudio /></Suspense></SceneBoundary> : <App />}
 </StrictMode>);
