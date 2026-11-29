@@ -142,7 +142,11 @@ class DeliveryWorkflow:
             raise ProviderFailure("invalid_delivery_evidence", DELIVERY_INPUT_ERROR)
         build, report, digest = self._delivery_build_evidence(session, run, cycle)
         qa_report = self._delivery_artifact(
-            session, run, delivery.qa_report_artifact_id, "test_report", origin="test"
+            session,
+            run,
+            delivery.qa_report_artifact_id,
+            "test_report",
+            origin="llm" if run.live_profile else "test",
         )
         manifest = self._delivery_artifact(
             session, run, delivery.manifest_artifact_id, "candidate_manifest"
@@ -177,7 +181,7 @@ class DeliveryWorkflow:
                 select(Run)
                 .join(Delivery, Delivery.run_id == Run.id)
                 .where(
-                    Run.mode == "test",
+                    (Run.mode == "test") | Run.live_profile.is_not(None),
                     Run.workflow_version == DELIVERY_VERSION,
                     Run.status == "running",
                     Run.pause_requested.is_(False),
@@ -223,7 +227,7 @@ class DeliveryWorkflow:
             or delivery.publication_fence != lease.fencing_token
             or delivery.package_generation != lease.request.generation
             or delivery.publication_expires_at <= self.clock()
-            or run.mode != "test"
+            or (run.mode != "test" and not run.live_profile)
             or run.workflow_version != DELIVERY_VERSION
             or run.status not in {"running", "pausing", "blocked"}
         ):
@@ -400,6 +404,7 @@ class DeliveryWorkflow:
             raise ProviderFailure("invalid_delivery_evidence", DELIVERY_INPUT_ERROR)
         context = {
             "package": {
+                **({"source": "live"} if run.live_profile else {}),
                 **{name: getattr(delivery, name) for name in QualityPins.model_fields},
                 **{
                     f"package_{name}": getattr(delivery, f"package_{name}")

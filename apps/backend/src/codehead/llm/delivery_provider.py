@@ -1,6 +1,7 @@
 """Typed deployment documentation from independently verified delivery evidence."""
 
 import json
+from dataclasses import asdict
 from typing import Literal
 
 from pydantic import Field
@@ -14,7 +15,7 @@ from codehead.llm.provider import ArtifactDraft, ProviderFailure
 
 class DeploymentPackage(QualityPins):
     schema_version: Literal[1] = 1
-    source: Literal["test"] = "test"
+    source: Literal["test", "live"] = "test"
     package_id: str
     package_generation: int = Field(ge=1)
     package_manifest_hash: Digest
@@ -108,7 +109,10 @@ def validate_inputs(request):
 
 
 def drafts(request):
-    package = validate_inputs(request)
+    return _drafts(validate_inputs(request))
+
+
+def _drafts(package):
     runbook = (
         "# Локальный запуск Clinic Demo\n\n"
         f"Пакет `{package.package_id}`, генерация {package.package_generation}, "
@@ -134,18 +138,51 @@ def drafts(request):
     ), "Статический пакет и локальная инструкция по подтверждённым результатам QA и smoke."
 
 
+def _valid_live_output(package, result, raw):
+    documents = {item.artifact_type: item for item in result.artifacts}
+    expected_response = {
+        "artifacts": [asdict(item) for item in result.artifacts],
+        "summary": result.summary,
+        "files": [],
+    }
+    if (
+        result.files
+        or len(result.artifacts) != 2
+        or documents.keys() != {"deployment_package", "runbook"}
+        or raw != expected_response
+    ):
+        return False
+    draft = documents["deployment_package"]
+    runbook = documents["runbook"]
+    if (
+        draft.media_type != "application/json"
+        or runbook.media_type != "text/markdown"
+        or not runbook.content.strip()
+    ):
+        return False
+    document = json.loads(draft.content, object_pairs_hook=_unique_json)
+    if DeploymentPackage.model_validate(document, strict=True) != package:
+        return False
+    expected = package.model_dump(mode="json")
+    if "schema_version" not in document:
+        del expected["schema_version"]
+    return document == expected
+
+
 def validate_output(request, result):
-    expected, _ = drafts(request)
+    package = validate_inputs(request)
     try:
         raw = json.loads(result.raw_response, object_pairs_hook=_unique_json)
-        from dataclasses import asdict
-
-        valid = {item.artifact_type: item for item in result.artifacts} == {
-            item.artifact_type: item for item in expected
-        } and raw == {
-            "artifacts": [asdict(item) for item in result.artifacts],
-            "summary": result.summary,
-        }
+        if package.source == "live":
+            valid = _valid_live_output(package, result, raw)
+        else:
+            expected, _ = _drafts(package)
+            valid = {item.artifact_type: item for item in result.artifacts} == {
+                item.artifact_type: item for item in expected
+            } and raw == {
+                "artifacts": [asdict(item) for item in result.artifacts],
+                "summary": result.summary,
+            }
     except (TypeError, ValueError):
         valid = False
     if not valid:

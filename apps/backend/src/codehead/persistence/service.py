@@ -48,7 +48,7 @@ from codehead.contracts import (
 from codehead.errors import DomainError
 from codehead.persistence.candidates import candidate_view
 from codehead.persistence.database import Database
-from codehead.persistence.delivery import DeliveryTransactions
+from codehead.persistence.delivery import DELIVERY_VERSION, DeliveryTransactions
 from codehead.persistence.export import (
     archive_run,
     attempt_trace_view,
@@ -118,12 +118,57 @@ def payload_hash(payload) -> str:
 
 
 class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions):
-    def __init__(self, database: Database, *, package_compiler=None):
+    def __init__(self, database: Database, *, package_compiler=None, live_config=None):
         from codehead.delivery.package import PackageCompiler
 
         self.database = database
         self.clock = now
         self.package_compiler = package_compiler or PackageCompiler()
+        self.live_config = live_config
+
+    def _live_worker_present(self, session, profile):
+        return (
+            session.scalar(
+                select(WorkerHeartbeat.owner)
+                .where(
+                    WorkerHeartbeat.live_profile == profile,
+                    WorkerHeartbeat.expires_at > self.clock(),
+                )
+                .limit(1)
+            )
+            is not None
+        )
+
+    def live_start(self):
+        if self.live_config is None:
+            return None
+        offer = self.live_config.offer
+        with self.database.read() as session:
+            return offer if self._live_worker_present(session, offer.configuration_id) else None
+
+    def _start_limits(self, session, command):
+        requested = command.limits
+        if command.live_profile is None:
+            return requested
+        if self.live_config is None:
+            raise DomainError("live_unavailable", "Live-провайдер не настроен.", status=503)
+        offer = self.live_config.offer
+        if command.live_profile != offer.configuration_id:
+            raise DomainError(
+                "live_profile_changed", "Настройки Live изменились. Обновите страницу."
+            )
+        if not self._live_worker_present(session, offer.configuration_id):
+            raise DomainError(
+                "live_unavailable", "Ожидается worker с настройками Live.", status=503
+            )
+        limits = {}
+        for name in ("max_tokens", "max_cost_usd", "max_duration_seconds"):
+            ceiling = getattr(offer.limits, name)
+            value = getattr(requested, name) if name in requested.model_fields_set else None
+            if value is not None and value > ceiling:
+                raise DomainError("live_budget_exceeded", "Запрошенный лимит выше настройки Live.")
+            limits[name] = value if value is not None else ceiling
+        return requested.model_copy(update=limits)
 
     @staticmethod
     def _lock_commands(session):
@@ -284,8 +329,12 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             provider=attempts[-1].provider if attempts else "test" if is_test else None,
             model=attempts[-1].model if attempts else "clinic-fixture-v1" if is_test else None,
             latency_ms=total("latency_ms"),
-            cached_tokens=0 if is_test else None,
-            source="test" if is_test else "live" if attempts else "unconfigured",
+            cached_tokens=0 if is_test else total("cached_tokens"),
+            source="test"
+            if is_test
+            else "live"
+            if attempts or run.live_profile
+            else "unconfigured",
         )
 
     def _workflow_payload(self, session, run, action):
@@ -529,12 +578,14 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                 raise DomainError(
                     "conflict", "Уже есть незавершённый запуск. Завершите или отмените его."
                 )
+            limits = self._start_limits(session, command)
             profile = load_profile()
             run = Run(
                 id=identifier(),
                 project_id=project_id,
                 mode=command.mode,
                 workflow_version=command.workflow_version,
+                live_profile=command.live_profile,
                 test_scenario=command.test_scenario,
                 injection_done=False,
                 requirements_version=project.requirements_version,
@@ -543,7 +594,7 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                 acceptance_suite_hash=profile.suite_hash,
                 template_hash=profile.template_hash,
                 status="created",
-                limits=command.limits.model_dump(mode="json"),
+                limits=limits.model_dump(mode="json"),
                 last_event_seq=0,
                 created_at=now(),
                 started_at=None,
@@ -932,6 +983,23 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                 if changed:
                     self._emit_workflow(session, run, "worker.disconnected")
 
+    def _resume_provider_analysis(self, session, run, task):
+        if task.role == "qa" and run.workflow_version in QUALITY_WORKFLOW_VERSIONS:
+            analysis = session.scalar(
+                select(QualityCycle).where(
+                    QualityCycle.run_id == run.id, QualityCycle.task_id == task.id
+                )
+            )
+        elif task.role == "devops" and run.workflow_version == DELIVERY_VERSION:
+            analysis = self._delivery(session, run.id)
+        else:
+            return
+        if analysis is None or analysis.status != "blocked":
+            raise DomainError("conflict", "Анализ для повторной попытки больше не актуален.")
+        analysis.status, analysis.blocked_reason, analysis.finished_at = "analyzing", None, None
+        if task.role == "devops":
+            analysis.updated_at = self.clock()
+
     def resolve_decision(self, decision_id, command: DecisionResolution, key, correlation_id):
         from codehead.llm.redaction import redact
 
@@ -974,6 +1042,17 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                 self._save_receipt(session, scope, key, digest, response)
                 return response
             task = session.get(Task, decision.task_id)
+            if decision.kind == "candidate_execution":
+                candidate = candidate_view(session, run.id)
+                if (
+                    not run.live_profile
+                    or task.status != "waiting_for_decision"
+                    or candidate is None
+                    or candidate.status != "ready"
+                    or candidate.manifest_artifact_id not in decision.artifact_ids
+                    or run.cancel_requested
+                ):
+                    raise DomainError("conflict", "Версия кандидата для проверки изменилась.")
             if command.choice == "retry_files":
                 attempt = session.get(AgentRun, decision.attempt_id)
                 if (
@@ -1005,6 +1084,10 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
             if command.choice in {"approve", "retry_with_risk", "retry_files"}:
                 task.status, task.blocked_reason = "queued", None
                 if command.choice == "retry_with_risk":
+                    attempt = session.get(AgentRun, decision.attempt_id)
+                    if attempt is None or attempt.status != "uncertain":
+                        raise DomainError("conflict", "Неизвестный исход уже изменился.")
+                    self._resume_provider_analysis(session, run, task)
                     session.add(
                         Decision(
                             id=identifier(),
@@ -1041,6 +1124,8 @@ class ProjectService(PreviewTransactions, DeliveryTransactions, ToolTransactions
                     (
                         "Автор отклонил повтор предложения файлов."
                         if decision.kind == "file_conflict"
+                        else "Автор отклонил выполнение этой версии кандидата."
+                        if decision.kind == "candidate_execution"
                         else "Автор отклонил архитектуру."
                     ),
                 )

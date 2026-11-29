@@ -11,7 +11,7 @@ from codehead.llm.provider import ProviderFailure
 from codehead.llm.quality_provider import evidence_status, validate_output
 from codehead.persistence.candidates import candidate_view
 from codehead.persistence.delivery import DELIVERY_VERSION
-from codehead.persistence.models import Agent, Artifact, QualityCycle, Task, ToolRun
+from codehead.persistence.models import Agent, Artifact, Decision, QualityCycle, Task, ToolRun
 from codehead.persistence.service import identifier
 from codehead.persistence.tools import PIN_FIELDS, SUPPORTED_TOOLS
 
@@ -58,7 +58,7 @@ class QualityTransactions:
         return artifact
 
     def _quality_ready(self, session, run, candidate):
-        if run.test_scenario != "standard" and not run.injection_done:
+        if run.mode == "test" and run.test_scenario != "standard" and not run.injection_done:
             from codehead.clinic.quality_fixtures import storage_fixture
 
             fixture = storage_fixture()
@@ -102,6 +102,34 @@ class QualityTransactions:
         view = candidate_view(session, run.id)
         if not self._candidate_pins(run, view):
             raise InvalidFile("QA требует готовый закреплённый кандидат.")
+        if not self._candidate_execution_approved(session, run, view):
+            reason = "Проверьте исходники этой версии перед локальным выполнением Runner."
+            task.status, task.blocked_reason = "waiting_for_decision", reason
+            task.record_version += 1
+            run.status, run.blocked_reason = "blocked", reason
+            agent = next(agent for agent in self._agents(session, run.id) if agent.role == "qa")
+            agent.lifecycle, agent.activity, agent.current_task_id = "blocked", "waiting", task.id
+            session.add(
+                Decision(
+                    id=identifier(),
+                    run_id=run.id,
+                    task_id=task.id,
+                    kind="candidate_execution",
+                    status="open",
+                    version=1,
+                    title=f"Проверка исходников кандидата v{view.revision}",
+                    summary=reason,
+                    choices=["approve", "reject"],
+                    artifact_ids=[
+                        view.manifest_artifact_id,
+                        *(file.artifact_id for file in view.files if file.origin == "generated"),
+                    ],
+                    blocking=True,
+                    created_at=self.clock(),
+                )
+            )
+            self._emit_workflow(session, run, "candidate.waiting_for_review", task_id=task.id)
+            return
         cycle = QualityCycle(
             id=identifier(),
             run_id=run.id,

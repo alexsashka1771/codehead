@@ -28,7 +28,7 @@ export function useWorkspace() {
   const pendingRef = useRef(false);
   const projectMutationVersion = useRef(0);
   const runMutationVersions = useRef(new Map<string, number>());
-  const startIntent = useRef<{ projectId: string; mode: StartRun['mode']; scenario: StartRun['test_scenario']; key: string } | null>(null);
+  const startIntents = useRef<Partial<Record<NonNullable<StartRun['mode']>, { fingerprint: string; key: string }>>>({});
   const [testScenario, setTestScenario] = useState<NonNullable<StartRun['test_scenario']>>('standard');
   const decisionIntent = useRef<{ fingerprint: string; key: string } | null>(null);
   const toolIntents = useRef(new Map<string, string>());
@@ -36,6 +36,10 @@ export function useWorkspace() {
   const [acceptedTools, setAcceptedTools] = useState<AcceptedTool[]>([]);
   const selectionVersion = useRef(0);
   const [revision, setRevision] = useState(0);
+  const liveCapability = capabilities?.capabilities.find(capability => capability.id === 'live_generation');
+  const offer = capabilities?.live_start;
+  const liveStart = !loading && !error && liveCapability?.status === 'available' && offer?.limits.max_tokens != null
+    && offer.limits.max_cost_usd != null && offer.limits.max_duration_seconds != null ? offer : null;
   const refresh = useCallback(() => setRevision((value) => value + 1), []);
   const observeToolSnapshot = useCallback((snapshot: Snapshot | null) => {
     if (!snapshot) return;
@@ -109,8 +113,8 @@ export function useWorkspace() {
     return () => controller.abort();
   }, [selection.projectId, revision]);
 
-  function selectProject(projectId: string) { startIntent.current = null; selectionVersion.current += 1; selectionRef.current = { projectId, runId: null }; setSelection(selectionRef.current); }
-  function selectTestScenario(scenario: NonNullable<StartRun['test_scenario']>) { if (pendingRef.current) return; startIntent.current = null; setTestScenario(scenario); }
+  function selectProject(projectId: string) { startIntents.current = {}; selectionVersion.current += 1; selectionRef.current = { projectId, runId: null }; setSelection(selectionRef.current); }
+  function selectTestScenario(scenario: NonNullable<StartRun['test_scenario']>) { if (pendingRef.current) return; delete startIntents.current.test; setTestScenario(scenario); }
   function selectRun(runId: string) { selectionVersion.current += 1; selectionRef.current = { ...selectionRef.current, runId }; setSelection(selectionRef.current); setActionError(null); }
 
   function recordRunMutation(run: RunView) {
@@ -137,22 +141,25 @@ export function useWorkspace() {
 
   async function start(mode: StartRun['mode'] = 'live', scenario: StartRun['test_scenario'] = testScenario) {
     const projectId = selectionRef.current.projectId;
-    if (!projectId || pendingRef.current) return;
+    if (!projectId || pendingRef.current || (mode === 'live' && !liveStart)) return;
     pendingRef.current = true;
     setPending(mode === 'test' ? 'start-test' : 'start'); setActionError(null);
     const selectedScenario = mode === 'test' ? scenario : 'standard';
-    if (startIntent.current?.projectId !== projectId || startIntent.current.mode !== mode || startIntent.current.scenario !== selectedScenario) {
-      startIntent.current = { projectId, mode, scenario: selectedScenario, key: crypto.randomUUID() };
+    const selectedOffer = mode === 'live' ? liveStart ?? undefined : undefined;
+    const fingerprint = JSON.stringify([projectId, mode, selectedScenario, selectedOffer?.configuration_id]);
+    const intents = startIntents.current;
+    if (intents[mode]?.fingerprint !== fingerprint) {
+      intents[mode] = { fingerprint, key: crypto.randomUUID() };
     }
     try {
-      const run = await api.start(projectId, startIntent.current.key, mode, selectedScenario);
-      startIntent.current = null;
+      const run = await api.start(projectId, intents[mode].key, mode, selectedScenario, selectedOffer);
+      delete intents[mode];
       recordRunMutation(run);
       if (selectionRef.current.projectId === projectId) {
         setSelection({ projectId, runId: run.id });
       }
     } catch (cause) {
-      if (cause instanceof ApiError && !cause.problem.retriable) startIntent.current = null;
+      if (cause instanceof ApiError && !cause.problem.retriable) delete intents[mode];
       if (selectionRef.current.projectId === projectId) setActionError(errorMessage(cause));
     } finally { pendingRef.current = false; setPending(null); }
   }
@@ -238,6 +245,7 @@ export function useWorkspace() {
 
   return {
     projects, runs, capabilities, loading, runsLoading, error, actionError, pending, selection, acceptedTools, testScenario, selectTestScenario,
+    liveStart, liveReason: liveCapability?.reason,
     project: projects.find((project) => project.id === selection.projectId) ?? null,
     run: runs.find((run) => run.id === selection.runId) ?? null,
     selectProject, selectRun, createProject, start, command, resolveDecision, queueTool, observeToolSnapshot, refresh,

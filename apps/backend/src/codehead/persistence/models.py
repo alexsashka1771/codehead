@@ -59,6 +59,7 @@ class Run(Base):
     project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
     mode: Mapped[str] = mapped_column(String(20))
     workflow_version: Mapped[str] = mapped_column(String(40))
+    live_profile: Mapped[str | None] = mapped_column(String(64))
     requirements_version: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(24))
     limits: Mapped[dict] = mapped_column(JSONB)
@@ -212,6 +213,7 @@ class AgentRun(Base):
     stop_reason: Mapped[str | None] = mapped_column(String(100))
     input_tokens: Mapped[int | None] = mapped_column(Integer)
     output_tokens: Mapped[int | None] = mapped_column(Integer)
+    cached_tokens: Mapped[int | None] = mapped_column(Integer)
     cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 8))
     latency_ms: Mapped[float | None] = mapped_column(Float)
     error_code: Mapped[str | None] = mapped_column(String(100))
@@ -256,6 +258,7 @@ class WorkerHeartbeat(Base):
     __tablename__ = "worker_heartbeats"
 
     owner: Mapped[str] = mapped_column(String(100), primary_key=True)
+    live_profile: Mapped[str | None] = mapped_column(String(64))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     supported_roles: Mapped[list] = mapped_column(JSONB)

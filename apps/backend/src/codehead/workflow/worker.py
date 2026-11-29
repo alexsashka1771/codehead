@@ -2,6 +2,7 @@
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -63,6 +64,7 @@ class Worker:
 
         renewal = threading.Thread(target=renew, daemon=True)
         renewal.start()
+        result = None
         try:
             try:
                 if lease.request.role == "devops":
@@ -73,7 +75,15 @@ class Worker:
                             "package_unavailable",
                             "Целостность пакета перед DevOps не подтверждена.",
                         ) from failure
-                result = lease.provider.run(lease.request)
+                request = lease.request
+                if lease.deadline is not None:
+                    remaining = (lease.deadline - self.service.clock()).total_seconds()
+                    if remaining <= 0:
+                        raise ProviderFailure("budget_exceeded", "Время вызова Live исчерпано.")
+                    request = replace(
+                        request, timeout_seconds=min(request.timeout_seconds, remaining)
+                    )
+                result = lease.provider.run(request)
                 if lease_lost.is_set():
                     self.service.recover()
                 else:
@@ -90,6 +100,10 @@ class Worker:
                             ) from failure
                     self.service.finish(lease, result)
             except ProviderFailure as failure:
+                if lease.reservation is not None and result is not None:
+                    failure.request_id = result.request_id
+                    failure.latency_ms = result.latency_ms
+                    failure.usage = result.reported_usage()
                 try:
                     self.service.fail(lease, failure)
                 except DomainError as stale:

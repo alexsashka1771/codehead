@@ -131,7 +131,7 @@ class PreviewWorkflow:
             runs = session.scalars(
                 select(Run)
                 .where(
-                    Run.mode == "test",
+                    (Run.mode == "test") | Run.live_profile.is_not(None),
                     Run.workflow_version == DELIVERY_VERSION,
                     or_(Run.status == "running", Run.status == "succeeded"),
                     select(ToolRun.id)

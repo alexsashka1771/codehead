@@ -20,6 +20,7 @@ from codehead.workflow.publication import PublicationTransactions
 
 SUPPORTED_TOOLS = ("validate_backend", "test_backend", "build_frontend")
 PIN_FIELDS = ("profile_version", "profile_hash", "acceptance_suite_hash", "template_hash")
+RUN_DURATION_REASON = "Исчерпан лимит времени запуска."
 
 
 @dataclass(frozen=True)
@@ -34,22 +35,47 @@ class ToolLease:
 
 
 class ToolTransactions:
-    def _quality_tool_remaining(self, run, tool):
-        if tool.qa_cycle_id is None:
-            return None
-        return run.limits["max_duration_seconds"] - (self.clock() - run.created_at).total_seconds()
-
-    def _expire_quality_tool(self, session, run, tool, owner):
-        cycle = session.get(QualityCycle, tool.qa_cycle_id)
-        self._quality_block(
-            session, run, cycle, "Исчерпан лимит времени запуска во время автоматического QA."
+    @staticmethod
+    def _candidate_execution_approved(session, run, candidate):
+        if run.mode == "test":
+            return True
+        return bool(
+            run.live_profile
+            and candidate is not None
+            and session.scalar(
+                select(Decision.id)
+                .where(
+                    Decision.run_id == run.id,
+                    Decision.kind == "candidate_execution",
+                    Decision.status == "resolved",
+                    Decision.choice == "approve",
+                    Decision.artifact_ids.contains([candidate.manifest_artifact_id]),
+                )
+                .limit(1)
+            )
         )
+
+    def _tool_remaining(self, run, tool):
+        if tool.qa_cycle_id is None and not run.live_profile:
+            return None
+        return self._remaining_duration(run)
+
+    def _expire_budgeted_tool(self, session, run, tool, owner):
+        reason = RUN_DURATION_REASON
+        if tool.qa_cycle_id is not None:
+            cycle = session.get(QualityCycle, tool.qa_cycle_id)
+            reason = "Исчерпан лимит времени запуска во время автоматического QA."
+            self._quality_block(session, run, cycle, reason)
         if tool.status == "created":
             tool.status, tool.finished_at = "cancelled", self.clock()
-            tool.error_code, tool.error_message = "run_duration_exceeded", run.blocked_reason
+            tool.error_code, tool.error_message = "run_duration_exceeded", reason
             tool.fencing_token += 1
             tool.lease_owner, tool.lease_expires_at = None, None
-            self._quality_tool_finished(session, run, tool)
+            if tool.qa_cycle_id is not None:
+                self._quality_tool_finished(session, run, tool)
+        elif tool.qa_cycle_id is None:
+            tool.status = "timed_out"
+            tool.error_code, tool.error_message = "run_duration_exceeded", reason
         self._emit_workflow(session, run, "budget.exceeded", actor_id=owner)
 
     def _occupied_slots(self, session, run):
@@ -114,7 +140,7 @@ class ToolTransactions:
                     "runner_unavailable", "Требуемый уровень изоляции Runner недоступен."
                 )
             if (
-                run.mode != "test"
+                (run.mode != "test" and not run.live_profile)
                 or run.workflow_version not in CANDIDATE_WORKFLOW_VERSIONS
                 or run.status not in {"running", "blocked"}
                 or run.cancel_requested
@@ -122,14 +148,20 @@ class ToolTransactions:
             ):
                 raise DomainError(
                     "conflict",
-                    "Проверки доступны для готового тестового кандидата активного запуска.",
+                    "Проверки доступны для готового кандидата активного запуска.",
                 )
+            if run.live_profile and self._remaining_duration(run) < 1:
+                raise DomainError("run_duration_exceeded", RUN_DURATION_REASON)
             try:
                 candidate = candidate_view(session, run.id)
             except InvalidFile as failure:
                 raise DomainError(
                     "conflict", "Закреплённая версия кандидата недоступна."
                 ) from failure
+            if not self._candidate_execution_approved(session, run, candidate):
+                raise DomainError(
+                    "candidate_not_reviewed", "Проверьте исходники этой версии кандидата."
+                )
             if (
                 not self._candidate_pins(run, candidate)
                 or candidate.id != command.workspace_id
@@ -232,7 +264,7 @@ class ToolTransactions:
             run = session.scalar(
                 select(Run)
                 .where(
-                    Run.mode == "test",
+                    (Run.mode == "test") | Run.live_profile.is_not(None),
                     Run.workflow_version.in_(CANDIDATE_WORKFLOW_VERSIONS),
                     Run.status.in_(["running", "blocked"]),
                     Run.pause_requested.is_(False),
@@ -263,10 +295,10 @@ class ToolTransactions:
             if not pending:
                 return None
             tool = pending[0]
-            remaining = self._quality_tool_remaining(run, tool)
+            remaining = self._tool_remaining(run, tool)
             if remaining is not None:
                 if remaining < 1:
-                    self._expire_quality_tool(session, run, tool, owner)
+                    self._expire_budgeted_tool(session, run, tool, owner)
                     return None
                 tool.timeout_seconds = min(tool.timeout_seconds, math.floor(remaining))
             try:
@@ -311,7 +343,7 @@ class ToolTransactions:
             and tool.fencing_token == lease.fencing_token
             and tool.lease_expires_at is not None
             and tool.lease_expires_at > self.clock()
-            and run.mode == "test"
+            and self._candidate_execution_approved(session, run, candidate)
             and run.workflow_version in CANDIDATE_WORKFLOW_VERSIONS
             and run.status in {"running", "blocked", "pausing"}
             and self._candidate_pins(run, candidate, tool)
@@ -338,9 +370,9 @@ class ToolTransactions:
             if run.status not in {"running", "blocked"}:
                 return False
             tool = self._tool_current(session, run, lease, status="created")
-            remaining = self._quality_tool_remaining(run, tool)
+            remaining = self._tool_remaining(run, tool)
             if remaining is not None and remaining < 1:
-                self._expire_quality_tool(session, run, tool, lease.owner)
+                self._expire_budgeted_tool(session, run, tool, lease.owner)
                 return False
             if tool.qa_cycle_id is not None and session.get(
                 QualityCycle, tool.qa_cycle_id
@@ -376,7 +408,7 @@ class ToolTransactions:
             cycle_blocked = tool.qa_cycle_id is not None and session.get(
                 QualityCycle, tool.qa_cycle_id
             ).status in {"blocked", "cancelled"}
-            remaining = self._quality_tool_remaining(run, tool)
+            remaining = self._tool_remaining(run, tool)
             return bool(
                 run.pause_requested
                 or run.cancel_requested
@@ -420,9 +452,9 @@ class ToolTransactions:
                 else None
             )
             tool.lease_owner, tool.lease_expires_at = None, None
-            remaining = self._quality_tool_remaining(run, tool)
+            remaining = self._tool_remaining(run, tool)
             if remaining is not None and remaining <= 0 and not run.cancel_requested:
-                self._expire_quality_tool(session, run, tool, lease.owner)
+                self._expire_budgeted_tool(session, run, tool, lease.owner)
             if hasattr(self, "_quality_tool_finished"):
                 self._quality_tool_finished(session, run, tool)
             self._settle_control(session, run)

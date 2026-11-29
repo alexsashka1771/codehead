@@ -1,6 +1,7 @@
 """Provider data contracts without persistence or implicit inference."""
 
 from dataclasses import dataclass
+from math import isfinite
 
 from codehead.contracts import FileProposal
 from codehead.llm.redaction import redact
@@ -21,6 +22,9 @@ class ProviderRequest:
     quality_context: dict | None = None
     repair_context: dict | None = None
     delivery_context: dict | None = None
+    timeout_seconds: float = 120
+    profile_context: dict | None = None
+    retry_feedback: str | None = None
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,14 @@ class ArtifactDraft:
     artifact_type: str
     content: str
     media_type: str = "text/markdown"
+
+
+@dataclass(frozen=True)
+class ProviderUsage:
+    input_tokens: int
+    output_tokens: int
+    cached_tokens: int
+    cost_usd: float
 
 
 @dataclass(frozen=True)
@@ -42,6 +54,19 @@ class ProviderResult:
     cost_usd: float | None
     latency_ms: float
     files: tuple[FileProposal, ...] = ()
+    cached_tokens: int | None = None
+
+    def reported_usage(self):
+        values = self.input_tokens, self.output_tokens, self.cached_tokens
+        if (
+            not all(type(value) is int and value >= 0 for value in values)
+            or self.cached_tokens > self.input_tokens
+            or self.cost_usd is None
+            or not isfinite(self.cost_usd)
+            or self.cost_usd < 0
+        ):
+            return None
+        return ProviderUsage(*values, self.cost_usd)
 
 
 class ProviderFailure(Exception):
@@ -56,6 +81,9 @@ class ProviderFailure(Exception):
         uncertain: bool = False,
         raw_response: str | None = None,
         stop_reason: str | None = None,
+        request_id: str | None = None,
+        usage: ProviderUsage | None = None,
+        latency_ms: float | None = None,
     ):
         self.code = code
         self.message = redact(message)
@@ -63,6 +91,9 @@ class ProviderFailure(Exception):
         self.uncertain = uncertain
         self.raw_response = redact(raw_response) if raw_response is not None else None
         self.stop_reason = stop_reason
+        self.request_id = request_id
+        self.usage = usage
+        self.latency_ms = latency_ms
         super().__init__(self.message)
 
 

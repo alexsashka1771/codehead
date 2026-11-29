@@ -15,6 +15,7 @@ export type MaxFilesPerProposal = number;
 export type MaxProposalBytes = number;
 export type WorkflowVersion = 'clinic-v2' | 'clinic-v3' | 'clinic-v4';
 export type TestScenario = 'standard' | 'repair_success' | 'repair_blocked';
+export type LiveProfile = string | null;
 export type Command = 'pause' | 'resume' | 'cancel' | 'retry_failed';
 export type SchemaVersion = 1;
 export type Name1 = string;
@@ -27,6 +28,7 @@ export type Id1 = string;
 export type ProjectId = string;
 export type Mode1 = 'live' | 'test';
 export type WorkflowVersion1 = string;
+export type LiveProfile1 = string | null;
 export type RequirementsVersion1 = number;
 export type RunStatus = 'created' | 'running' | 'pausing' | 'paused' | 'blocked' | 'succeeded' | 'failed' | 'cancelled';
 export type LastEventSeq = number;
@@ -124,7 +126,8 @@ export type RunId4 = string;
 export type TaskId2 = string | null;
 export type AttemptId = string | null;
 export type ToolRunId = string | null;
-export type Kind = 'architecture_approval' | 'uncertain_outcome' | 'file_conflict' | 'tool_uncertain_outcome';
+export type Kind =
+  'architecture_approval' | 'uncertain_outcome' | 'file_conflict' | 'tool_uncertain_outcome' | 'candidate_execution';
 export type Status1 = 'open' | 'resolved';
 export type Version1 = number;
 export type Title = string;
@@ -398,6 +401,10 @@ export type AppearanceId1 = string;
 export type InstructionsVersion1 = string;
 export type AllowedOperations1 = string[];
 export type Roles = RoleDefinition[];
+export type ConfigurationId = string;
+export type Provider2 = 'openai';
+export type Model2 = string;
+export type PriceVersion = string;
 export type Code = string;
 export type Message = string;
 export type CorrelationId7 = string;
@@ -519,6 +526,7 @@ export interface StartRun {
   limits?: RunLimits;
   workflow_version?: WorkflowVersion;
   test_scenario?: TestScenario;
+  live_profile?: LiveProfile;
 }
 export interface RunLimits {
   max_parallel_tasks?: MaxParallelTasks;
@@ -564,6 +572,7 @@ export interface RunView {
   project_id: ProjectId;
   mode: Mode1;
   workflow_version: WorkflowVersion1;
+  live_profile?: LiveProfile1;
   requirements_version: RequirementsVersion1;
   status: RunStatus;
   limits: RunLimits;
@@ -989,6 +998,7 @@ export interface CapabilitiesResponse {
   stage?: Stage;
   capabilities: Capabilities;
   roles: Roles;
+  live_start?: LiveStartView | null;
 }
 export interface Capability {
   id: Id12;
@@ -1002,6 +1012,13 @@ export interface RoleDefinition {
   appearance_id: AppearanceId1;
   instructions_version: InstructionsVersion1;
   allowed_operations?: AllowedOperations1;
+}
+export interface LiveStartView {
+  configuration_id: ConfigurationId;
+  provider: Provider2;
+  model: Model2;
+  price_version: PriceVersion;
+  limits: RunLimits;
 }
 export interface ApiProblem {
   code: Code;

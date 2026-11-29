@@ -157,7 +157,7 @@ def supervise(args):
             wait_until_ready(processes, args.api_port, args.frontend_port, stopped)
         print(f"\nCodeHead: http://127.0.0.1:{args.frontend_port}", flush=True)
         print(
-            "Explicit test worker; live unavailable. Ctrl+C stops owned processes."
+            "Worker ready. Ctrl+C stops owned processes."
             if not getattr(args, "no_worker", True)
             else "Foundation queue; worker disabled for this server. Ctrl+C stops API and UI.",
             flush=True,

@@ -1,7 +1,7 @@
 """Short, fenced worker transactions; provider calls never hold these sessions."""
 
-from dataclasses import dataclass
-from datetime import timedelta
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -20,6 +20,8 @@ from codehead.clinic.workspace import materialize
 from codehead.delivery.runtime import PreviewRuntime
 from codehead.errors import DomainError
 from codehead.llm.delivery_provider import validate_output as validate_delivery_output
+from codehead.llm.live_config import exceeds_reservation, reserve_live
+from codehead.llm.live_prompt import LIVE_INSTRUCTIONS_VERSION
 from codehead.llm.provider import LiveProviderUnavailable, ProviderFailure, ProviderRequest
 from codehead.llm.redaction import redact
 from codehead.llm.test_provider import TestProvider
@@ -46,6 +48,7 @@ from codehead.workflow.publication import NEXT_STAGE_REASON, PublicationTransact
 from codehead.workflow.quality_service import QUALITY_BOUNDARY, QualityTransactions
 
 DOCUMENT_ROLES = ("product_manager", "architect", "cto")
+LIVE_BUDGET_REASON = "Фактический расход или время вызова Live превысили резерв."
 SOURCE_ROLES = ("backend", "frontend")
 SUPPORTED_ROLES = DOCUMENT_ROLES + SOURCE_ROLES
 QUALITY_ROLES = SUPPORTED_ROLES + ("qa",)
@@ -69,6 +72,8 @@ class Lease:
     input_versions: dict[str, int]
     request: ProviderRequest
     provider: object
+    reservation: dict | None = None
+    deadline: datetime | None = None
 
 
 class WorkerService(
@@ -89,8 +94,19 @@ class WorkerService(
         preview_runtime=None,
         preview_data_root=None,
         frame_origins=None,
+        live_config=None,
+        live_provider=None,
     ):
-        super().__init__(database, package_compiler=package_compiler)
+        super().__init__(database, package_compiler=package_compiler, live_config=live_config)
+        if (live_config is None) != (live_provider is None):
+            raise ValueError("Live configuration and provider must be supplied together")
+        if live_config is not None and (
+            live_config.offer.provider != live_provider.name
+            or live_config.offer.model != live_provider.model
+        ):
+            raise ValueError("Live provider does not match the selected configuration")
+        self.live_provider = live_provider
+        self.live_profile = live_config.offer.configuration_id if live_config else None
         if not 1 <= lease_seconds <= 300:
             raise ValueError("Lease duration must be between 1 and 300 seconds")
         self.clock = clock
@@ -133,6 +149,7 @@ class WorkerService(
             session.add(heartbeat)
         heartbeat.supported_roles = list(DELIVERY_ROLES)
         heartbeat.supported_tools = list(self.supported_tools)
+        heartbeat.live_profile = self.live_profile
         heartbeat.updated_at = stamp
         heartbeat.expires_at = stamp + timedelta(seconds=self.lease_seconds)
 
@@ -141,10 +158,13 @@ class WorkerService(
             raise ValueError("Invalid worker identity")
         with self.database.sessions.begin() as session:
             self._register(session, owner)
+            supported_mode = Run.mode == "test"
+            if self.live_profile:
+                supported_mode = supported_mode | (Run.live_profile == self.live_profile)
             runs = session.scalars(
                 select(Run)
                 .where(
-                    Run.mode == "test",
+                    supported_mode,
                     Run.status.in_(["created", "running", "pausing", "paused", "blocked"]),
                 )
                 .with_for_update(skip_locked=True)
@@ -161,7 +181,9 @@ class WorkerService(
                     if agent.role in supported:
                         source = agent.role in SOURCE_ROLES
                         version = (
-                            "worker-test-qa-v1"
+                            LIVE_INSTRUCTIONS_VERSION
+                            if run.live_profile
+                            else "worker-test-qa-v1"
                             if agent.role == "qa"
                             else "worker-test-devops-v1"
                             if agent.role == "devops"
@@ -244,6 +266,50 @@ class WorkerService(
                 agent.current_task_id = task.id
         self._emit_workflow(session, run, action)
 
+    def _live_profile_context(self, run, role):
+        profile = self.profile
+        if (
+            run.profile_version,
+            run.profile_hash,
+            run.acceptance_suite_hash,
+            run.template_hash,
+        ) != (profile.id, profile.profile_hash, profile.suite_hash, profile.template_hash):
+            raise ProviderFailure(
+                "input_version_conflict", "Закреплённый профиль Clinic изменился."
+            )
+        entry_points = {
+            "architect": {"backend/main.py", "frontend/src/main.tsx"},
+            "backend": {"backend/main.py"},
+            "frontend": {
+                "frontend/src/main.tsx",
+                "frontend/package.json",
+                "frontend/vite.config.ts",
+            },
+        }.get(role, set())
+        return {
+            "definition": profile.definition,
+            "schemas": profile.schemas if role in {"architect", "backend", "frontend"} else None,
+            "template_files": [
+                {"relative_path": file.relative_path, "content": file.content}
+                for file in profile.template_files
+                if file.relative_path in entry_points
+            ],
+        }
+
+    def _provider_request(self, session, run, task, *, retry_feedback=None):
+        request = self._request(session, run, task)
+        if not run.live_profile:
+            return request
+        return replace(
+            request,
+            max_output_tokens=min(request.max_output_tokens, self.live_config.max_output_tokens),
+            profile_version=run.profile_version,
+            profile_hash=run.profile_hash,
+            acceptance_suite_hash=run.acceptance_suite_hash,
+            profile_context=self._live_profile_context(run, task.role),
+            retry_feedback=retry_feedback,
+        )
+
     def _request(self, session, run, task):
         project = session.get(Project, run.project_id)
         if project.requirements_version != run.requirements_version:
@@ -289,6 +355,7 @@ class WorkerService(
                 "architecture",
                 "api_contract",
                 "decision",
+                *({"database_schema"} if run.live_profile else set()),
                 *({"test_report", "bug", "tool_report"} if repair else set()),
             }:
                 continue
@@ -417,11 +484,25 @@ class WorkerService(
             if run is None:
                 return None
             self._accept_in_session(session, run)
+            if run.live_profile:
+                candidate = session.scalar(select(Candidate).where(Candidate.run_id == run.id))
+                if (
+                    candidate is not None
+                    and candidate.status == "ready"
+                    and self._candidate_execution_approved(session, run, candidate)
+                ):
+                    self._quality_ready(session, run, candidate)
             delivery = self._delivery(session, run.id)
             if self._finish_ready_run(session, run, delivery):
                 self._emit_workflow(session, run, "run.succeeded", actor_id=owner)
                 return None
             tasks = self._tasks(session, run.id)
+            attempts = self._attempts(session, run.id)
+            format_retries = {
+                attempt.task_id: attempt
+                for attempt in attempts
+                if attempt.parameters.get("retry_format") is True
+            }
             succeeded = {task.id for task in tasks if task.status == "succeeded"}
             ready = [
                 task
@@ -429,8 +510,12 @@ class WorkerService(
                 if (
                     task.status == "queued"
                     or task.status == "running"
-                    and task.role == "qa"
-                    and run.workflow_version in QUALITY_WORKFLOW_VERSIONS
+                    and (
+                        task.role == "qa"
+                        and run.workflow_version in QUALITY_WORKFLOW_VERSIONS
+                        or task.id in format_retries
+                        and task.attempt == format_retries[task.id].number
+                    )
                 )
                 and task.active_attempt_id is None
                 and all(dependency in succeeded for dependency in task.dependencies)
@@ -467,7 +552,9 @@ class WorkerService(
                 )
                 return None
             task = ready[0]
-            attempts = self._attempts(session, run.id)
+            retry = format_retries.get(task.id)
+            if retry is not None and task.attempt != retry.number:
+                retry = None
             limits = run.limits
             if task.role in SOURCE_ROLES and limits["max_files_per_proposal"] < 3:
                 self._block(
@@ -494,23 +581,59 @@ class WorkerService(
                     "budget.exceeded",
                 )
                 return None
-            if self._occupied_slots(session, run) >= limits["max_parallel_tasks"]:
+            occupied = self._occupied_slots(session, run)
+            if occupied >= limits["max_parallel_tasks"]:
                 return None
-            selected_provider = provider or (
-                TestProvider(
+            live = run.live_profile is not None and run.live_profile == self.live_profile
+            if run.live_profile is not None and not live:
+                if not self._live_worker_present(session, run.live_profile):
+                    self._block(
+                        session,
+                        run,
+                        [task],
+                        "Ожидается worker с закреплёнными настройками Live.",
+                        "provider_unavailable",
+                    )
+                return None
+            if live:
+                selected_provider = self.live_provider
+            elif run.mode == "test":
+                selected_provider = provider or TestProvider(
                     secrets=self.secrets,
                     delay_seconds=self.step_delay,
                     with_files=run.workflow_version in CANDIDATE_WORKFLOW_VERSIONS,
                 )
-                if run.mode == "test"
-                else LiveProviderUnavailable()
-            )
-            if run.mode != "test":
+            else:
                 selected_provider = LiveProviderUnavailable()
+            decisions = self._decisions(session, run.id)
+            reservation = None
+            deadline = None
             try:
-                request = self._request(session, run, task)
-                prompt = redact(selected_provider.prepare(request), self.secrets)
+                feedback = (retry.stop_reason or retry.error_code) if retry else None
+                request = self._provider_request(session, run, task, retry_feedback=feedback)
+                if live:
+                    deadline = run.created_at + timedelta(seconds=limits["max_duration_seconds"])
+                prepared = selected_provider.prepare(request)
+                prompt = redact(prepared, self.secrets)
+                if live:
+                    acknowledged = {
+                        decision.attempt_id
+                        for decision in decisions
+                        if decision.kind == "uncertain_outcome"
+                        and decision.status == "resolved"
+                        and decision.choice == "retry_with_risk"
+                    }
+                    reservation = reserve_live(
+                        self.live_config,
+                        prepared,
+                        request.max_output_tokens,
+                        attempts,
+                        limits,
+                        acknowledged=acknowledged,
+                    )
             except (ProviderFailure, InvalidFile) as failure:
+                if failure.code == "budget_exceeded" and occupied:
+                    return None
                 reason = (
                     "Live-провайдер не подключён. Для проверки процесса выберите тестовый запуск."
                     if failure.code == "provider_unavailable"
@@ -536,7 +659,7 @@ class WorkerService(
             agents = self._agents(session, run.id)
             for agent in agents:
                 if (
-                    run.mode == "test"
+                    (run.mode == "test" or live)
                     and agent.role in self._supported_roles(run)
                     and agent.lifecycle == "offline"
                 ):
@@ -567,7 +690,7 @@ class WorkerService(
             predecessor = next(
                 (
                     decision
-                    for decision in reversed(self._decisions(session, run.id))
+                    for decision in reversed(decisions)
                     if decision.task_id == task.id
                     and decision.choice in {"retry_with_risk", "retry_files"}
                 ),
@@ -588,7 +711,10 @@ class WorkerService(
                     "mode": run.mode,
                     "max_output_tokens": request.max_output_tokens,
                     "instructions_version": agent.instructions_version,
-                    "price_version": "not-billable-test-v1",
+                    "price_version": self.live_config.pricing.version
+                    if live
+                    else "not-billable-test-v1",
+                    **({"reservation": reservation} if live else {}),
                     "dispatched": False,
                     **(
                         {"quality_context": request.quality_context}
@@ -616,7 +742,11 @@ class WorkerService(
                 },
                 created_at=self.clock(),
                 redacted_prompt=prompt,
-                retry_of_attempt_id=predecessor.attempt_id if predecessor else None,
+                retry_of_attempt_id=retry.id
+                if retry
+                else predecessor.attempt_id
+                if predecessor
+                else None,
                 decision_id=predecessor.id if predecessor else None,
             )
             session.add(attempt)
@@ -633,6 +763,8 @@ class WorkerService(
                 dict(task.input_versions),
                 request,
                 selected_provider,
+                reservation,
+                deadline,
             )
 
     def _check(self, session, lease, *, statuses=("created", "running")):
@@ -768,6 +900,7 @@ class WorkerService(
         attempt.provider_request_id = result.request_id
         attempt.stop_reason = result.stop_reason
         attempt.input_tokens, attempt.output_tokens = result.input_tokens, result.output_tokens
+        attempt.cached_tokens = result.cached_tokens
         attempt.cost_usd, attempt.latency_ms = Decimal(str(result.cost_usd)), result.latency_ms
         attempt.redacted_response = redact(result.raw_response, self.secrets)
 
@@ -830,11 +963,14 @@ class WorkerService(
             except InvalidFile:
                 valid = False
         else:
+            expected = ARTIFACT_KINDS[lease.request.role]
+            if lease.request.role == "architect" and lease.reservation is not None:
+                expected = expected | {"database_schema"}
             valid = (
                 (
                     set(kinds) in ({"test_report"}, {"test_report", "bug"})
                     if lease.request.role == "qa"
-                    else set(kinds) == ARTIFACT_KINDS[lease.request.role]
+                    else set(kinds) == expected
                 )
                 and len(kinds) == len(set(kinds))
                 and not result.files
@@ -861,19 +997,31 @@ class WorkerService(
                 dispatched=True,
                 stop_reason=result.stop_reason,
             )
-        if (
-            not math.isfinite(result.latency_ms)
-            or result.latency_ms < 0
-            or result.cost_usd != 0
-            or result.input_tokens != 0
-            or result.output_tokens != 0
+        valid_latency = math.isfinite(result.latency_ms) and result.latency_ms >= 0
+        if not valid_latency or (
+            lease.reservation is None
+            and (result.cost_usd, result.input_tokens, result.output_tokens) != (0, 0, 0)
         ):
             raise ProviderFailure(
                 "invalid_provider_output",
-                "Тестовый источник вернул неверный usage.",
+                "Провайдер вернул неверный usage.",
                 dispatched=True,
                 stop_reason=result.stop_reason,
             )
+        if lease.reservation is not None:
+            usage = result.reported_usage()
+            if usage is None:
+                raise ProviderFailure(
+                    "provider_usage_unknown", "Расход вызова Live неизвестен.", dispatched=True
+                )
+            if exceeds_reservation(usage, lease.reservation) or self.clock() >= lease.deadline:
+                raise ProviderFailure(
+                    "budget_exceeded",
+                    LIVE_BUDGET_REASON,
+                    dispatched=True,
+                    raw_response=result.raw_response,
+                    stop_reason=result.stop_reason,
+                )
         with self.database.sessions.begin() as session:
             run, task, attempt = self._check(session, lease, statuses=("running",))
             if task.role == "qa" and not run.cancel_requested:
@@ -887,7 +1035,9 @@ class WorkerService(
                     self._settle_control(session, run)
                     return
                 try:
-                    current = self._request(session, run, task)
+                    current = self._provider_request(
+                        session, run, task, retry_feedback=lease.request.retry_feedback
+                    )
                     if current != lease.request:
                         raise ProviderFailure(
                             "invalid_delivery_evidence", "Источники DevOps изменились."
@@ -959,7 +1109,7 @@ class WorkerService(
                     input_versions=dict(lease.input_versions),
                     created_at=self.clock(),
                     provenance={
-                        "origin": "test",
+                        "origin": "llm" if run.live_profile else "test",
                         "producer_id": attempt.id,
                         "parent_artifact_id": None,
                     },
@@ -1018,14 +1168,51 @@ class WorkerService(
                 failure.code,
                 redact(failure.message, self.secrets),
             )
+            exceeded = (
+                lease.reservation is not None
+                and failure.usage is not None
+                and exceeds_reservation(failure.usage, lease.reservation)
+            )
+            if exceeded and not failure.uncertain:
+                attempt.error_code, attempt.error_message = "budget_exceeded", LIVE_BUDGET_REASON
             attempt.parameters = {**attempt.parameters, "dispatched": failure.dispatched}
             attempt.stop_reason = failure.stop_reason
+            attempt.provider_request_id = failure.request_id
+            attempt.latency_ms = failure.latency_ms
+            if failure.usage is not None:
+                attempt.input_tokens = failure.usage.input_tokens
+                attempt.output_tokens = failure.usage.output_tokens
+                attempt.cached_tokens = failure.usage.cached_tokens
+                attempt.cost_usd = Decimal(str(failure.usage.cost_usd))
             attempt.redacted_response = (
                 redact(failure.raw_response, self.secrets)
                 if failure.raw_response and len(failure.raw_response.encode("utf-8")) <= 262144
                 else None
             )
             self._release(task)
+            if (
+                lease.reservation is not None
+                and attempt.number == 1
+                and failure.dispatched
+                and not failure.uncertain
+                and failure.usage is not None
+                and not exceeded
+                and not run.cancel_requested
+                and self.clock() < lease.deadline
+                and (
+                    failure.code == "invalid_provider_output"
+                    or failure.code == "incomplete_provider_output"
+                    and failure.stop_reason == "max_output_tokens"
+                )
+            ):
+                attempt.parameters = {**attempt.parameters, "retry_format": True}
+                agent = session.get(Agent, attempt.agent_id)
+                agent.lifecycle, agent.activity, agent.current_task_id = "idle", "waiting", task.id
+                self._settle_control(session, run)
+                self._emit_workflow(
+                    session, run, "attempt.format_retry", actor_id=lease.owner, task_id=task.id
+                )
+                return
             task.status = "blocked" if failure.uncertain or not failure.dispatched else "failed"
             task.blocked_reason = attempt.error_message
             if task.role == "qa":

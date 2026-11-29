@@ -132,9 +132,11 @@ def capabilities(request: Request):
         required_tools=(*SUPPORTED_TOOLS, *RUNTIME_TOOLS),
         require_single=True,
     )
+    live_start = request.app.state.service.live_start() if ready else None
     return CapabilitiesResponse(
         stage="worker" if connected else "foundation",
         roles=list(ROLE_DEFINITIONS),
+        live_start=live_start,
         capabilities=[
             Capability(id="persistence", status=persistence, reason=reason),
             Capability(id="event_stream", status=persistence, reason=reason),
@@ -189,15 +191,19 @@ def capabilities(request: Request):
             ),
             Capability(
                 id="live_generation",
-                status="disabled",
-                reason="Live-провайдер не подключён. Заглушка доступна в тестовом режиме.",
+                status="available" if live_start else "disabled",
+                reason=None
+                if live_start
+                else reason
+                or request.app.state.live_reason
+                or "Ожидается worker с настройками Live.",
             ),
             Capability(
                 id="runner",
                 status="available" if runner else "disabled",
                 reason=(
                     "Ручные validate_backend, test_backend и build_frontend "
-                    "для тестового кандидата, изоляция process_only."
+                    "для закреплённой версии кандидата, изоляция process_only."
                 )
                 if runner
                 else ("Worker с validate_backend, test_backend и build_frontend не подключён."),
@@ -284,6 +290,7 @@ def _audit_secrets(request: Request, service: ProjectService) -> tuple[str, ...]
         value
         for value in (
             settings.command_token.get_secret_value(),
+            settings.llm_api_key.get_secret_value(),
             configured_password,
             service.database.engine.url.password,
         )

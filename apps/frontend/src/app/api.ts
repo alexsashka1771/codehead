@@ -1,6 +1,6 @@
 import type {
   AgentRunView, ApiProblem, ArtifactContent, ArtifactView, AttemptTrace, CapabilitiesResponse,
-  CandidateView, CreateProject, DecisionResolution, DecisionView, EventsPage, PreviewCommand, PreviewSessionView, PreviewView, ProjectView,
+  CandidateView, CreateProject, DecisionResolution, DecisionView, EventsPage, LiveStartView, PreviewCommand, PreviewSessionView, PreviewView, ProjectView,
   RunCommand, RunView, SessionInfo, Snapshot, StartRun, ToolCommand, ToolRunView, UsageSummary,
 } from '../../../../packages/contracts';
 
@@ -82,7 +82,14 @@ export const api = {
   projects: (signal?: AbortSignal) => request<ProjectView[]>('/api/projects', { signal }),
   createProject: (input: CreateProject, key: string) => post<ProjectView>('/api/projects', input, key),
   runs: (projectId: string, signal?: AbortSignal) => request<RunView[]>(`/api/projects/${encodeURIComponent(projectId)}/runs`, { signal }),
-  start: (projectId: string, key: string, mode: StartRun['mode'] = 'live', testScenario: StartRun['test_scenario'] = 'standard') => post<RunView>(`/api/projects/${encodeURIComponent(projectId)}/runs`, { ...startParameters, mode, test_scenario: mode === 'test' ? testScenario : 'standard' }, key),
+  start: (projectId: string, key: string, mode: StartRun['mode'] = 'live', testScenario: StartRun['test_scenario'] = 'standard', liveStart?: LiveStartView) => {
+    const offer = mode === 'live' ? liveStart : undefined;
+    const input: StartRun = {
+      ...startParameters, mode, test_scenario: mode === 'test' ? testScenario : 'standard',
+      limits: offer?.limits ?? startParameters.limits, live_profile: offer?.configuration_id,
+    };
+    return post<RunView>(`/api/projects/${encodeURIComponent(projectId)}/runs`, input, key);
+  },
   snapshot: (runId: string, signal?: AbortSignal) => request<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot`, { signal }),
   recordedSnapshot: (runId: string, signal?: AbortSignal) => request<Snapshot>(`/api/runs/${encodeURIComponent(runId)}/snapshot?recording=true`, { signal }),
   recordedEvents: (runId: string, after: number, signal?: AbortSignal) => request<EventsPage>(`/api/runs/${encodeURIComponent(runId)}/events?after_seq=${after}&limit=100&recording=true`, { signal }),

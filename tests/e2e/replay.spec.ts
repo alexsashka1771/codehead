@@ -133,11 +133,12 @@ test('plays a full Clinic recording and exports its audit without executing anot
   await openProjectControls(page);
   const apiReads: string[] = [];
   const unwanted: string[] = [];
-  let replayNavigated = false;
+  const isReplayUrl = (url: string) => new URL(url).searchParams.get('view') === 'replay';
   page.on('request', req => {
     const url = new URL(req.url());
-    if (req.isNavigationRequest() && url.searchParams.get('view') === 'replay') replayNavigated = true;
-    if (!replayNavigated || !url.pathname.startsWith('/api/')) return;
+    if (!url.pathname.startsWith('/api/')) return;
+    // The workspace can still send requests while navigation is pending.
+    if (!isReplayUrl(req.headers().referer ?? req.frame().url())) return;
     apiReads.push(url.pathname + url.search);
     const recording = url.searchParams.get('recording') === 'true';
     if (req.method() !== 'GET' || !recording && !url.pathname.startsWith('/api/artifacts/') && !url.pathname.endsWith('/export')) {
@@ -146,7 +147,7 @@ test('plays a full Clinic recording and exports its audit without executing anot
   });
   page.on('websocket', ws => {
     const path = new URL(ws.url()).pathname;
-    if (replayNavigated && path.startsWith('/api/')) unwanted.push(`WS ${path}`);
+    if (path.startsWith('/api/') && isReplayUrl(page.url())) unwanted.push(`WS ${path}`);
   });
   await page.getByRole('link', { name: 'Открыть Replay' }).click();
   await expect(page.getByText('Replay', { exact: true })).toBeVisible();

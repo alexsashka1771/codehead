@@ -1013,6 +1013,17 @@
           },
           "title": "Roles",
           "type": "array"
+        },
+        "live_start": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LiveStartView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -1222,7 +1233,8 @@
             "architecture_approval",
             "uncertain_outcome",
             "file_conflict",
-            "tool_uncertain_outcome"
+            "tool_uncertain_outcome",
+            "candidate_execution"
           ],
           "title": "Kind",
           "type": "string"
@@ -1729,6 +1741,41 @@
         "content"
       ],
       "title": "FileProposal",
+      "type": "object"
+    },
+    "LiveStartView": {
+      "additionalProperties": false,
+      "properties": {
+        "configuration_id": {
+          "pattern": "^[a-f0-9]{64}$",
+          "title": "Configuration Id",
+          "type": "string"
+        },
+        "provider": {
+          "const": "openai",
+          "title": "Provider",
+          "type": "string"
+        },
+        "model": {
+          "title": "Model",
+          "type": "string"
+        },
+        "price_version": {
+          "title": "Price Version",
+          "type": "string"
+        },
+        "limits": {
+          "$ref": "#/$defs/RunLimits"
+        }
+      },
+      "required": [
+        "configuration_id",
+        "provider",
+        "model",
+        "price_version",
+        "limits"
+      ],
+      "title": "LiveStartView",
       "type": "object"
     },
     "Location": {
@@ -3094,6 +3141,18 @@
           "title": "Workflow Version",
           "type": "string"
         },
+        "live_profile": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Live Profile"
+        },
         "requirements_version": {
           "title": "Requirements Version",
           "type": "integer"
@@ -3409,6 +3468,19 @@
           ],
           "title": "Test Scenario",
           "type": "string"
+        },
+        "live_profile": {
+          "anyOf": [
+            {
+              "pattern": "^[a-f0-9]{64}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Live Profile"
         }
       },
       "title": "StartRun",

@@ -80,6 +80,14 @@ class RunLimits(Contract):
     max_proposal_bytes: int = Field(default=262144, ge=1024, le=262144)
 
 
+class LiveStartView(Contract):
+    configuration_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    provider: Literal["openai"]
+    model: str
+    price_version: str
+    limits: RunLimits
+
+
 class FileProposal(Contract):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, frozen=True)
     relative_path: str = Field(min_length=1, max_length=240)
@@ -105,9 +113,16 @@ class StartRun(Contract):
     limits: RunLimits = Field(default_factory=RunLimits)
     workflow_version: WorkflowVersion = WORKFLOW_VERSION
     test_scenario: Literal["standard", "repair_success", "repair_blocked"] = "standard"
+    live_profile: str | None = Field(
+        default=None, pattern=r"^[a-f0-9]{64}$", exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def scenario_scope(self):
+        if self.live_profile is not None and (
+            self.mode != "live" or self.workflow_version != WORKFLOW_VERSION
+        ):
+            raise ValueError("Профиль Live доступен для текущей версии workflow.")
         if self.test_scenario != "standard" and (
             self.mode != "test" or self.workflow_version not in QUALITY_WORKFLOW_VERSIONS
         ):
@@ -120,6 +135,7 @@ class RunView(Contract):
     project_id: str
     mode: Literal["live", "test"]
     workflow_version: str
+    live_profile: str | None = None
     requirements_version: int
     status: RunStatus
     limits: RunLimits
@@ -332,7 +348,11 @@ class DecisionView(Contract):
     attempt_id: str | None
     tool_run_id: str | None = None
     kind: Literal[
-        "architecture_approval", "uncertain_outcome", "file_conflict", "tool_uncertain_outcome"
+        "architecture_approval",
+        "uncertain_outcome",
+        "file_conflict",
+        "tool_uncertain_outcome",
+        "candidate_execution",
     ]
     status: Literal["open", "resolved"]
     version: int = Field(ge=1)
@@ -691,6 +711,7 @@ class CapabilitiesResponse(Contract):
     stage: Literal["foundation", "worker"] = "foundation"
     capabilities: list[Capability]
     roles: list[RoleDefinition]
+    live_start: LiveStartView | None = None
 
 
 class ApiProblem(Contract):

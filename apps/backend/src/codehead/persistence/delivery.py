@@ -33,7 +33,7 @@ class DeliveryTransactions:
     @staticmethod
     def _ready_delivery(run, delivery):
         return (
-            run.mode == "test"
+            (run.mode == "test" or bool(run.live_profile))
             and run.workflow_version == DELIVERY_VERSION
             and run.status == "succeeded"
             and delivery is not None
